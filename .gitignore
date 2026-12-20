@@ -227,6 +227,7 @@ __marimo__/
 # Never commit raw datasets, private ground-truth mappings, or tool outputs.
 # ==============================================================================
 /local_staging/
+/.local_docs/
 /data/
 /processed/
 /tool_outputs/
