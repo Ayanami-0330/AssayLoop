@@ -221,3 +221,37 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# ==============================================================================
+# AssayLoop: Benchmark Data, Private Ground Truth & Heavy Artifact Isolation
+# Never commit raw datasets, private ground-truth mappings, or tool outputs.
+# ==============================================================================
+/local_staging/
+/data/
+/processed/
+/tool_outputs/
+/receptors/
+/runs/
+private_gt/
+*.csv
+*.tsv
+*.parquet
+*.feather
+*.sdf
+*.mol
+*.mol2
+*.pdb
+*.cif
+*.mmcif
+*.pdbqt
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.h5
+*.hdf5
+*.pkl
+*.joblib
+*.tar.gz
+*.zip
+

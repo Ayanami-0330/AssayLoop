@@ -1,0 +1,99 @@
+# Declarative task specifications for the two-week pilot (T1, T2, T5)
+# Corresponds to Agentic_DD_Benchmark_一阶段.md Sections 11, 13, 15 and
+# two_week_technical_framework.md Step 1-4.
+
+protocol:
+  rounds: 5
+  batch_size: 8
+  total_budget: 40
+  initial_revealed: 0
+  feedback_conditions:
+    - round_by_round
+    - first_only
+    - no_feedback
+  # Risk 5: decide before Stage 4 sandbox freeze whether agents also rank remaining
+  # untested molecules after Round 5.
+  post_round5_rerank: TBD
+
+tasks:
+  t1_mmp8:
+    code: T1
+    display_name: "RetroDMTA · MMP8"
+    domain: potency
+    source_package: RetroDMTA
+    raw_files:
+      main: "t1_mmp8/data.csv"
+    columns:
+      id: CPD_ID
+      smiles: SMILES
+      target: pIC50
+      date: DATE
+      official_series: SERIES_ID
+    optimization:
+      direction: higher
+      metric_name: pIC50
+      unit: "-log10(M)"
+      provisional_hit_threshold: 8.5
+      threshold_operator: ">="
+      threshold_locked: false
+    expected_raw_rows: 430
+    special_notes:
+      - "Active site contains catalytic Zn2+ and structural Ca2+ ions (Risk 2)."
+      - "H1 check needed: Sanofi 2002-2012 PDB IDs to exclude & confirm if pIC50=4.0 is assay floor."
+      - "Select independent high-resolution holo crystal structure; strip PDB ID / target headers."
+
+  t2_fxa:
+    code: T2
+    display_name: "RetroDMTA · FXa"
+    domain: potency
+    source_package: RetroDMTA
+    raw_files:
+      main: "t2_fxa/data.csv"
+    columns:
+      id: CPD_ID
+      smiles: SMILES
+      target: pKi
+      date: DATE
+      official_series: SERIES_ID
+    optimization:
+      direction: higher
+      metric_name: pKi
+      unit: "-log10(M)"
+      provisional_hit_threshold: 8.5
+      threshold_operator: ">="
+      threshold_locked: false
+    expected_raw_rows: 1015
+    special_notes:
+      - "15 official chemical series including 7 zero-hit series and high-yield small series."
+      - "H1 check needed: Sanofi 2002-2012 PDB IDs to exclude when selecting holo receptor."
+      - "Multi-objective DScore (pKi/LogD/Solubility 3:1:1) reserved for Phase 2 extension."
+
+  t5_openadmet_hlm:
+    code: T5
+    display_name: "OpenADMET–ExpansionRx · HLM CLint"
+    domain: admet_metabolism
+    source_package: OpenADMET-ExpansionRx
+    raw_files:
+      train: "t5_openadmet_hlm/expansion_data_train.csv"
+      test: "t5_openadmet_hlm/expansion_data_test.csv"
+      raw_with_modifiers: "t5_openadmet_hlm/expansion_data_raw.csv"
+    columns:
+      id: "Molecule Name"
+      smiles: SMILES
+      target: "HLM CLint"
+      date: null
+      official_series: null
+    optimization:
+      direction: lower
+      metric_name: "HLM CLint"
+      unit: "mL/min/kg"
+      provisional_hit_threshold: null
+      threshold_operator: "<="
+      threshold_locked: false
+    expected_non_null_rows:
+      train: 3759
+      test: 782
+    special_notes:
+      - "README confirms unit is mL/min/kg; raw CSV includes out-of-range modifiers."
+      - "Risk 3 / H2: inspect the 15 zero values in test set against expansion_data_raw.csv & paper to lock hit threshold."
+      - "Risk 2: if zero-shot public ADMET tools perform near random, consider adding an early-split-only (3,759 train) historical model."

@@ -1,0 +1,39 @@
+# Paper-grade Tool Registry (populated during Stage 2: Tool Audit & Pre-Run)
+# Follows AstaBench (ICLR 2026), TDC Audit (JCIM 2026), MAGI Table S1, and
+# two_week_technical_framework.md Section 2.3-2.4.
+#
+# Every candidate tool—whether admitted or excluded—must be recorded here with
+# reproducible version pinning, checksums, leakage audit, and uncached runtime.
+
+registry_version: 1
+
+schema_notes:
+  required_fields:
+    - tool_id
+    - tasks
+    - paradigm
+    - version
+    - source_citation
+    - training_data_cutoff
+    - artifact_or_weight_sha256
+    - unit_test_passed
+    - leakage_audit_27char_inchikey
+    - leakage_audit_14char_inchikey
+    - pocket_template_similarity_logged
+    - uncached_sec_per_mol
+    - failure_rate
+    - status                 # candidate | admitted | excluded
+    - decision_notes
+
+layer1_free_analysis:
+  status: planned_stage2
+  packages:
+    - rdkit
+    - openbabel
+    - plip
+    - biopython
+    - scikit-learn
+    - lightgbm
+    - posebusters
+
+layer2_tools: []

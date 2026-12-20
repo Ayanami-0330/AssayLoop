@@ -1,0 +1,28 @@
+# Canonical directory layout under ASSAYLOOP_DATA_ROOT
+# On Google Colab Pro, ASSAYLOOP_DATA_ROOT defaults to:
+#   /content/drive/MyDrive/AssayLoop_Data
+# Locally (for smoke tests / staging), pass --data-root or set ASSAYLOOP_DATA_ROOT.
+
+default_colab_data_root: /content/drive/MyDrive/AssayLoop_Data
+
+directories:
+  raw: raw
+  receptors: receptors
+  processed: processed
+  private_gt: private_gt
+  tool_outputs: tool_outputs
+  runs: runs
+  reports: reports
+
+# Explicit visibility boundary enforced by the Stage 4 evaluator sandbox.
+# Anything listed under evaluator_only must NEVER be mounted or exposed to agents.
+visibility:
+  agent_visible:
+    - processed
+    - tool_outputs
+  evaluator_only:
+    - raw
+    - private_gt
+    - receptors
+    - runs
+    - reports

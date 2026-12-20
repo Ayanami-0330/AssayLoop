@@ -1,0 +1,40 @@
+# Immutable SHA-256 manifest for raw pilot dataset files stored in Google Drive
+# Relative paths are anchored at <ASSAYLOOP_DATA_ROOT>/raw/
+# Local read-only provenance: D:\Agentic DD\Benchmark构建\01_主力拆数据包\
+
+manifest_version: 1
+pilot_files:
+  - id: t1_mmp8_raw
+    task: t1_mmp8
+    rel_path: "t1_mmp8/data.csv"
+    local_source_rel: "RetroDMTA/data/MMP8/data.csv"
+    bytes: 44951
+    sha256: "936ccc7d83d5db6284c3bc9ebcd5202ea5501696e5cf7560e65d5cc6dd1396ff"
+
+  - id: t2_fxa_raw
+    task: t2_fxa
+    rel_path: "t2_fxa/data.csv"
+    local_source_rel: "RetroDMTA/data/FXA/data.csv"
+    bytes: 123138
+    sha256: "9d44f7ef6022f0abe28146bebc269e173bfc11a6879f788434fd6b27f9098cdc"
+
+  - id: t5_hlm_train
+    task: t5_openadmet_hlm
+    rel_path: "t5_openadmet_hlm/expansion_data_train.csv"
+    local_source_rel: "OpenADMET–ExpansionRx/expansion_data_train.csv"
+    bytes: 464076
+    sha256: "c5214ad8c8a4d7d4d09082fcce24fe16c97a980a1e0873b91b8c8e474b79f6e4"
+
+  - id: t5_hlm_test
+    task: t5_openadmet_hlm
+    rel_path: "t5_openadmet_hlm/expansion_data_test.csv"
+    local_source_rel: "OpenADMET–ExpansionRx/expansion_data_test.csv"
+    bytes: 221291
+    sha256: "e21c0ef19795317216287e924e00ca3ef9388b7032a7fa4c7f27e2580372c85e"
+
+  - id: t5_hlm_raw_modifiers
+    task: t5_openadmet_hlm
+    rel_path: "t5_openadmet_hlm/expansion_data_raw.csv"
+    local_source_rel: "OpenADMET–ExpansionRx/expansion_data_raw.csv"
+    bytes: 686791
+    sha256: "f674ec74cca1146bc386f832a32d4b8d921d3c312f92cb436cc005901c724a3c"

@@ -1,1 +1,51 @@
 # AssayLoop
+
+**Can wet-lab feedback improve an AI agent's molecular screening decisions under a tight 40-compound budget?**
+
+AssayLoop is a controlled replay benchmark for evaluating iterative, wet-lab-feedback-driven screening in drug discovery. During the two-week pilot phase, it focuses on three distinct tasks:
+
+- **T1 (`t1_mmp8`)**: RetroDMTA · MMP8 (`pIC50 ↑`, 430 compounds, catalytic Zn²⁺/Ca²⁺ metalloprotease)
+- **T2 (`t2_fxa`)**: RetroDMTA · FXa (`pKi ↑`, 1,015 compounds, 15 chemical series with sparse high-yield pockets)
+- **T5 (`t5_openadmet_hlm`)**: OpenADMET–ExpansionRx · HLM CLint (`mL/min/kg ↓`, 782 test + 3,759 early train)
+
+## Architecture: Code in GitHub, Data & Artifacts in Google Drive, Compute in Colab
+
+- **Code & Configs (GitHub)**: All reusable logic lives in `src/assayloop/`, declarative parameters in `configs/`, CLI entrypoints in `scripts/`, and paper-grade audit manifests in `registry/`.
+- **Thin Colab Launchers (`notebooks/`)**: Notebooks only mount Drive, pull the latest repo into Colab's ephemeral disk, and invoke `scripts/`.
+- **Data Isolation (Google Drive `AssayLoop_Data/`)**: Raw datasets, private ground truth (`private_gt/`), and heavy pre-run tool outputs (`tool_outputs/`) never enter Git. Public candidate pools (`processed/`) and evaluator ground truth (`private_gt/`) are physically separated from Day 1.
+
+## Repository Layout
+
+```text
+AssayLoop/
+├── configs/
+│   ├── paths.yaml                  # Canonical directory layout & ground-truth isolation map
+│   ├── tasks/pilot_tasks.yaml      # Task definitions for T1, T2, T5
+│   └── envs/README.md              # Per-tool isolated Colab env strategy
+├── registry/
+│   ├── data_manifest.yaml          # Raw dataset SHA-256 checksums
+│   ├── tool_registry.yaml          # Paper-grade tool audit & runtime registry
+│   └── human_verification_log.md   # Tracker for academic checks (H1-H4) & Risks 1-5
+├── src/assayloop/
+│   ├── config.py                   # YAML config & ASSAYLOOP_DATA_ROOT resolver
+│   ├── utils/hashing.py            # SHA-256 file & manifest verification
+│   ├── data/                       # Stage 1: ChEMBL RDKit curation & clustering
+│   ├── tools/                      # Stage 2: leakage audit, pre-run adapters & cached query API
+│   ├── eval/                       # Stage 3: local bias audit & B0-B3 baselines
+│   └── sandbox/                    # Stage 4: isolated evaluator harness & snapshot forking
+├── scripts/
+│   ├── stage_drive_bundle.py       # Local helper to stage raw CSVs for Drive upload
+│   └── verify_setup.py             # End-to-end config, Drive tree & SHA-256 check
+├── notebooks/
+│   └── 00_colab_bootstrap.ipynb    # Thin Stage 0 Colab verification launcher
+└── tests/
+    └── test_setup.py               # Automated smoke tests
+```
+
+## Quickstart (Local Verification)
+
+```bash
+pip install -e . --no-build-isolation --no-deps
+pytest
+python scripts/verify_setup.py --data-root local_staging/AssayLoop_Data
+```
