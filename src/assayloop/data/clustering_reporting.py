@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from assayloop.data.clustering import AGGLOM_CUTOFFS
 from assayloop.data.reporting import render_md_table
 from assayloop.utils.common import fmt_float, fmt_pct
 
@@ -13,8 +12,11 @@ def _fmt(val: float | None, digits: int = 3) -> str:
     return fmt_float(val, digits=digits)
 
 
-def _cutoff_range_label() -> str:
-    return f"d={min(AGGLOM_CUTOFFS):.2f}-{max(AGGLOM_CUTOFFS):.2f}"
+def _cutoff_range_label(report: dict[str, Any]) -> str:
+    cutoffs = [float(val) for val in report["clustering_config"]["agglom_cutoffs"]]
+    if not cutoffs:
+        raise ValueError("report['clustering_config']['agglom_cutoffs'] must be non-empty.")
+    return f"d={min(cutoffs):.2f}-{max(cutoffs):.2f}"
 
 
 def _format_structural_cells(st: dict[str, Any]) -> list[Any]:
@@ -45,7 +47,7 @@ def _overview(report: dict[str, Any]) -> list[str]:
     t2_blind = report["t2_clustering"]["blind_selection"]
     t2_b_m = t2_blind["selected_method"]
     t2_b_cal = report["t2_clustering"]["calibration"][t2_b_m]
-    cutoff_label = _cutoff_range_label()
+    cutoff_label = _cutoff_range_label(report)
     baseline_count = len(report["t5_clustering"]["structural"]) - int(sel["candidate_count"])
     return [
         "# AssayLoop Stage 1 Part 2: Isolation Materialization & Backend Clustering",
@@ -189,6 +191,7 @@ def _render_isolation_section(ver: dict[str, Any]) -> list[str]:
 def _render_calibration_section(
     title: str,
     task_clustering: dict[str, Any],
+    cutoff_label: str,
 ) -> list[str]:
     calibration = task_clustering["calibration"]
     structural = task_clustering["structural"]
@@ -224,7 +227,7 @@ def _render_calibration_section(
             "(retained directly as the primary grouping for this task)."
         ),
         (
-            f"- Unsupervised `{blind['candidate_prefix']}` (`{_cutoff_range_label()}`) "
+            f"- Unsupervised `{blind['candidate_prefix']}` (`{cutoff_label}`) "
             f"reference comparison across all {len(calibration)} evaluated partitions: "
             f"selects **`{blind_method}`** (mode `{blind['selection_mode']}`, "
             f"guardrails `{blind_top['guardrails_passed']}/4`, "
@@ -259,7 +262,7 @@ def _render_t5_section(report: dict[str, Any]) -> list[str]:
     sel = report["t5_selection"]
     structs = report["t5_clustering"]["structural"]
     prefix = sel["candidate_prefix"]
-    cutoff_label = _cutoff_range_label()
+    cutoff_label = _cutoff_range_label(report)
     family_rows = [
         [
             (
@@ -435,6 +438,7 @@ def render_stage1_clustering_markdown(report: dict[str, Any]) -> str:
     """Render an English executive overview and Stage 1 Part 2 isolation/clustering tables."""
     env = report["environment"]
     pkgs = env["packages"]
+    cutoff_label = _cutoff_range_label(report)
     lines = _overview(report)
     lines.extend(
         [
@@ -448,12 +452,14 @@ def render_stage1_clustering_markdown(report: dict[str, Any]) -> str:
         _render_calibration_section(
             "2A. T1 Official SERIES_ID Reference Comparison (MMP8)",
             report["t1_clustering"],
+            cutoff_label,
         )
     )
     lines.extend(
         _render_calibration_section(
             "2B. T2 Official SERIES_ID Reference Comparison (FXa)",
             report["t2_clustering"],
+            cutoff_label,
         )
     )
     lines.extend(_render_t5_section(report))

@@ -8,13 +8,13 @@ import platform
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from assayloop import __version__, load_data_paths, load_pilot_tasks
 from assayloop.data import (
-    DEFAULT_T5_CANDIDATE_THRESHOLDS,
     DEFAULT_ZERO_TOL,
     StandardizedMol,
+    StandardizedRecord,
     audit_cross_split_overlap,
     audit_split_records,
     audit_t5_censoring_and_thresholds,
@@ -24,6 +24,7 @@ from assayloop.data import (
     load_potency_task_rows,
     load_t5_task_rows,
     render_stage1_audit_markdown,
+    resolve_t5_sensitivity_thresholds,
     standardize_smiles_chembl,
     summarize_racemate_triplets,
 )
@@ -39,11 +40,37 @@ _TRACKED_PACKAGES = (
 )
 
 
-def _t5_thresholds_from_cfg(t5_cfg: dict[str, Any]) -> tuple[float, ...]:
-    specs = t5_cfg.get("optimization", {}).get("sensitivity_thresholds")
-    if not specs:
-        return DEFAULT_T5_CANDIDATE_THRESHOLDS
-    return tuple(float(item["value"]) for item in specs)
+def _resolve_t5_thresholds(
+    t5_cfg: dict[str, Any],
+    t5_te_full_recs: Sequence[StandardizedRecord],
+) -> tuple[tuple[float, ...], dict[str, Any]]:
+    opt = t5_cfg["optimization"]
+    fixed_specs = opt["fixed_sensitivity_thresholds"]
+    quantile_specs = opt["quantile_sensitivity_levels"]
+    fixed_vals = [float(item["value"]) for item in fixed_specs]
+    quantile_levels = [float(item["quantile"]) for item in quantile_specs]
+    thresholds, computed_quantiles = resolve_t5_sensitivity_thresholds(
+        t5_te_full_recs,
+        fixed_thresholds=fixed_vals,
+        quantile_levels=quantile_levels,
+    )
+    labelled_quantiles = [
+        {
+            "quantile": row["quantile"],
+            "value": row["value"],
+            "label": str(spec["label"]),
+        }
+        for spec, row in zip(quantile_specs, computed_quantiles)
+    ]
+    meta = {
+        "fixed": [
+            {"value": float(item["value"]), "label": str(item["label"])}
+            for item in fixed_specs
+        ],
+        "runtime_quantiles": labelled_quantiles,
+        "resolved_thresholds": list(thresholds),
+    }
+    return thresholds, meta
 
 
 def _load_and_audit_potency_task(
@@ -117,7 +144,7 @@ def run_stage1_audit(
     t5_1010_rep, t5_1010_ent = audit_split_records(t5_te_full_recs, split_name="t5_test_full")
 
     pkgs = {label: package_version(dist) for label, dist in _TRACKED_PACKAGES}
-    t5_thresholds = _t5_thresholds_from_cfg(t5_cfg)
+    t5_thresholds, t5_thr_meta = _resolve_t5_thresholds(t5_cfg, t5_te_full_recs)
     report = {
         "schema_version": 2,
         "manifest_verification": manifest,
@@ -127,6 +154,7 @@ def run_stage1_audit(
             "python_version": platform.python_version(),
             "packages": pkgs,
         },
+        "t5_sensitivity_thresholds": t5_thr_meta,
         "splits": {
             "t1_mmp8": t1_rep,
             "t2_fxa": t2_rep,

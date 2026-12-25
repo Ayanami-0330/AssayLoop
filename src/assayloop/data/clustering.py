@@ -7,17 +7,13 @@ import statistics
 from collections import Counter
 from typing import Any, Sequence
 
-BUTINA_CUTOFFS = (0.30, 0.40, 0.50, 0.60, 0.65)
-# In achiral ECFP4 (Morgan2, 2048-bit) space, distance 0.55-0.75 (mean intra-cluster
-# pairwise Tanimoto 0.25-0.45) captures macro chemotype/series granularity aligned with
-# pharmaceutical SERIES_ID (T1/T2) and Step 1 coarse chemotype clustering.
-AGGLOM_CUTOFFS = (0.55, 0.60, 0.65, 0.70, 0.75)
-PRIMARY_CLUSTERING_PREFIX = "agg_avg_"
 LEAKAGE_THRESHOLDS = (0.50, 0.60, 0.70)
-GUARDRAIL_MAX_SINGLETON_FRACTION = 0.25
-GUARDRAIL_MIN_SIZE15_COVERAGE = 0.50
-GUARDRAIL_MIN_SIZE15_CLUSTERS = 5
-GUARDRAIL_MAX_LARGEST_FRACTION = 0.50
+REQUIRED_GUARDRAIL_KEYS = (
+    "max_singleton_fraction",
+    "min_size_ge_15_coverage",
+    "min_size_ge_15_cluster_count",
+    "max_largest_cluster_fraction",
+)
 _QUANTILES = (("p10", 0.10), ("p25", 0.25), ("p50", 0.50), ("p75", 0.75), ("p90", 0.90))
 
 
@@ -236,15 +232,17 @@ def summarize_structural_partition(
 def select_primary_clustering(
     structural_summaries: dict[str, dict[str, Any]],
     *,
-    candidate_prefix: str = PRIMARY_CLUSTERING_PREFIX,
-    guardrails: dict[str, float | int] | None = None,
+    candidate_prefix: str,
+    guardrails: dict[str, float | int],
 ) -> dict[str, Any]:
     """Select macro series cutoff in one clustering family by max mean Silhouette."""
-    g = guardrails or {}
-    max_singleton = float(g.get("max_singleton_fraction", GUARDRAIL_MAX_SINGLETON_FRACTION))
-    min_size15_cov = float(g.get("min_size_ge_15_coverage", GUARDRAIL_MIN_SIZE15_COVERAGE))
-    min_size15_cnt = int(g.get("min_size_ge_15_cluster_count", GUARDRAIL_MIN_SIZE15_CLUSTERS))
-    max_largest = float(g.get("max_largest_cluster_fraction", GUARDRAIL_MAX_LARGEST_FRACTION))
+    missing = [key for key in REQUIRED_GUARDRAIL_KEYS if key not in guardrails]
+    if missing:
+        raise KeyError(f"Missing required clustering guardrail keys: {missing}")
+    max_singleton = float(guardrails["max_singleton_fraction"])
+    min_size15_cov = float(guardrails["min_size_ge_15_coverage"])
+    min_size15_cnt = int(guardrails["min_size_ge_15_cluster_count"])
+    max_largest = float(guardrails["max_largest_cluster_fraction"])
     candidates = {
         method: summary
         for method, summary in sorted(structural_summaries.items())
@@ -539,10 +537,12 @@ def run_clustering_method_grid(
     items: Sequence[tuple[str, str, str]],
     sim_matrix: Sequence[Sequence[float]],
     *,
-    butina_cutoffs: Sequence[float] = BUTINA_CUTOFFS,
-    agglom_cutoffs: Sequence[float] = AGGLOM_CUTOFFS,
+    butina_cutoffs: Sequence[float],
+    agglom_cutoffs: Sequence[float],
 ) -> tuple[list[str], list[list[float]], dict[str, dict[str, str]]]:
     """Execute the full Murcko, Butina, and agglomerative clustering grid in canonical order."""
+    if not butina_cutoffs or not agglom_cutoffs:
+        raise ValueError("butina_cutoffs and agglom_cutoffs must both be non-empty.")
     ordered_items = sorted(items, key=lambda triple: triple[0])
     keys = [triple[0] for triple in ordered_items]
     input_keys = [triple[0] for triple in items]

@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from assayloop import get_repo_root
+import assayloop.data.diagnostics as diagnostics_mod
 from assayloop.data import (
     AssayMeasurement,
     Entity27Summary,
@@ -23,9 +24,11 @@ from assayloop.data import (
     audit_target_pileup,
     classify_14_group_entities,
     classify_stereoisomer_pair,
+    compute_censored_pool_quantiles,
     parse_assay_measurement,
     parse_inchikey_blocks,
     parse_standard_inchi_layers,
+    resolve_t5_sensitivity_thresholds,
     standardize_smiles_chembl,
     summarize_racemate_triplets,
 )
@@ -468,7 +471,40 @@ def test_t5_censoring_regime_shift_and_full_pool_thresholds() -> None:
             train_records=tr_recs,
             test_full_records=te_full,
             test_ml_ready_records=te_782,
+            candidate_thresholds=(4.5, 5.0),
         )
+
+
+def test_censored_pool_quantiles_and_no_hardcoded_threshold_defaults() -> None:
+    assert not hasattr(diagnostics_mod, "DEFAULT_T5_CANDIDATE_THRESHOLDS")
+    assert not hasattr(diagnostics_mod, "DEFAULT_REGIME_THRESHOLDS")
+
+    # 6 items: [< 4.5, 4.0 (below bound), 10.2, 15.6, 15.7, > 252.5].
+    # q=0.50 -> pos=2.5 -> midpoint(10.2, 15.6) = 12.9; q=0.70 -> pos=3.5 -> 15.65.
+    meas = [
+        parse_assay_measurement(v)
+        for v in ("< 4.5", "4.0", "10.2", "15.6", "15.7", "> 252.5")
+    ]
+    resolved = compute_censored_pool_quantiles(meas, (0.50, 0.70))
+    assert resolved[0]["value"] == pytest.approx(12.9)
+    assert resolved[1]["value"] == pytest.approx(15.65)
+
+    # Undecidable: inside left-censored zone, below max_left_bound, straddling bound, or right.
+    for bad_q in (0.10, 0.20, 0.30, 0.90):
+        with pytest.raises(ValueError, match="censored|undecidable"):
+            compute_censored_pool_quantiles(meas, (bad_q,))
+
+    recs = [
+        _rec(idx, f"E-002100{idx}", val, ik27=f"AAAAAAAAAAAA{idx:02d}-UHFFFAOYSA-N")
+        for idx, val in enumerate(("< 4.5", "4.0", "10.2", "15.6", "15.7", "> 252.5"))
+    ]
+    combined, computed = resolve_t5_sensitivity_thresholds(
+        recs,
+        fixed_thresholds=(4.5, 18.9),
+        quantile_levels=(0.70,),
+    )
+    assert combined == pytest.approx((4.5, 15.65, 18.9))
+    assert computed == [{"quantile": 0.70, "value": pytest.approx(15.65)}]
 
 
 def test_racemate_triplets_and_floor_pileup() -> None:
@@ -543,13 +579,19 @@ def test_run_stage1_audit_cli_end_to_end(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     (raw / "t5_openadmet_hlm" / "expansion_data_test.csv").write_text(
-        "Molecule Name,SMILES,HLM CLint\nE-0021000,CCC,0.0\nE-0022000,CCCC,\n",
+        "Molecule Name,SMILES,HLM CLint\n"
+        "E-0021000,CCC,0.0\n"
+        "E-0021001,CCCO,15.6\n"
+        "E-0021002,CCCCO,15.7\n"
+        "E-0022000,CCCC,\n",
         encoding="utf-8",
     )
     (raw / "t5_openadmet_hlm" / "expansion_data_raw.csv").write_text(
         "Molecule Name,SMILES,HLM CLint\n"
         "E-0001001,CCO,15\n"
         "E-0021000,CCC,0\n"
+        "E-0021001,CCCO,15.6\n"
+        "E-0021002,CCCCO,15.7\n"
         "E-0022000,CCCC,< 4.5\n",
         encoding="utf-8",
     )
@@ -576,7 +618,15 @@ def test_run_stage1_audit_cli_end_to_end(tmp_path: Path) -> None:
         "      test: t5_openadmet_hlm/expansion_data_test.csv\n"
         "      raw_with_modifiers: t5_openadmet_hlm/expansion_data_raw.csv\n"
         "    columns: {id: 'Molecule Name', smiles: SMILES, target: 'HLM CLint'}\n"
-        "    expected_non_null_rows: {train: 1, test: 1}\n",
+        "    optimization:\n"
+        "      hit_threshold: 4.5\n"
+        "      threshold_operator: '<='\n"
+        "      fixed_sensitivity_thresholds:\n"
+        "        - {value: 4.5, label: late_test_assay_lloq}\n"
+        "        - {value: 8.6, label: early_train_reporting_lloq}\n"
+        "      quantile_sensitivity_levels:\n"
+        "        - {quantile: 0.8333333333333334, label: full_pool_high_q}\n"
+        "    expected_non_null_rows: {train: 1, test: 3}\n",
         encoding="utf-8",
     )
 
@@ -584,6 +634,8 @@ def test_run_stage1_audit_cli_end_to_end(tmp_path: Path) -> None:
         "CCO": ("LFQSCWFLJHTTHZ-UHFFFAOYSA-N", "InChI=1S/C2H6O/c1-2-3"),
         "CCC": ("ATUOYWHBWRKTHZ-UHFFFAOYSA-N", "InChI=1S/C3H8/c1-3-2"),
         "CCCC": ("IJDNQMDRQITEOD-UHFFFAOYSA-N", "InChI=1S/C4H10/c1-3-4-2"),
+        "CCCO": ("BDERNNLLQCIKSG-UHFFFAOYSA-N", "InChI=1S/C3H8O/c1-2-3-4"),
+        "CCCCO": ("LRHPLDYGYMQRHN-UHFFFAOYSA-N", "InChI=1S/C4H10O/c1-2-3-4-5"),
     }
 
     def fake_std(smi: str | None) -> StandardizedMol:
@@ -613,13 +665,36 @@ def test_run_stage1_audit_cli_end_to_end(tmp_path: Path) -> None:
         tasks_config_path=cfg,
     )
     data = json.loads(out["json_path"].read_text(encoding="utf-8"))
-    assert data["splits"]["t5_test_ml_ready"]["layer1_records"]["total_records"] == 1
-    assert data["splits"]["t5_test_full"]["layer1_records"]["total_records"] == 2
+    assert data["splits"]["t5_test_ml_ready"]["layer1_records"]["total_records"] == 3
+    assert data["splits"]["t5_test_full"]["layer1_records"]["total_records"] == 4
     assert data["t5_cross_split_overlap"]["train_vs_test_full"]["exact_27_overlap_count"] == 0
+    assert data["t5_sensitivity_thresholds"]["runtime_quantiles"][0]["value"] == pytest.approx(
+        15.65
+    )
+    assert data["t5_sensitivity_thresholds"]["resolved_thresholds"] == pytest.approx(
+        [4.5, 8.6, 15.65]
+    )
     md = out["md_path"].read_text(encoding="utf-8")
     assert "## Executive Summary" in md and "E-0021088" in md and "flowchart LR" in md
+    assert "15.65" in md
     assert r"| Split \| Status |" in md
     assert r"| `test_csv\|missing` |" in md
+
+    # Missing required sensitivity threshold config fails loudly instead of falling back.
+    bad_cfg = tmp_path / "tasks_missing_thr.yaml"
+    bad_cfg.write_text(
+        cfg.read_text(encoding="utf-8").replace(
+            "fixed_sensitivity_thresholds", "removed_key"
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(KeyError, match="fixed_sensitivity_thresholds"):
+        mod.run_stage1_audit(
+            data_root=tmp_path / "AssayLoop_Data",
+            verify_manifest=False,
+            standardizer_fn=fake_std,
+            tasks_config_path=bad_cfg,
+        )
 
 
 def test_chembl_standardizer_organic_rules_and_isotope_flag() -> None:

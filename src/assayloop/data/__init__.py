@@ -20,8 +20,7 @@ from assayloop.data.chemistry import (
     standardize_smiles_chembl,
 )
 from assayloop.data.clustering import (
-    AGGLOM_CUTOFFS,
-    PRIMARY_CLUSTERING_PREFIX,
+    REQUIRED_GUARDRAIL_KEYS,
     cluster_agglomerative_tanimoto,
     cluster_butina,
     cluster_murcko_scaffolds,
@@ -42,13 +41,13 @@ from assayloop.data.clustering import (
 from assayloop.data.clustering_reporting import render_stage1_clustering_markdown
 from assayloop.data.diagnostics import (
     DEFAULT_FLOOR_TOL,
-    DEFAULT_REGIME_THRESHOLDS,
-    DEFAULT_T5_CANDIDATE_THRESHOLDS,
     DEFAULT_T5_REGIME_CUTOFF_ID,
     DEFAULT_ZERO_TOL,
     audit_t5_censoring_and_thresholds,
     audit_t5_regime_shift,
     audit_target_pileup,
+    compute_censored_pool_quantiles,
+    resolve_t5_sensitivity_thresholds,
     summarize_racemate_triplets,
 )
 from assayloop.data.loaders import (
@@ -72,16 +71,13 @@ from assayloop.data.pool_builder import (
 from assayloop.data.reporting import render_md_table, render_stage1_audit_markdown
 
 __all__ = [
-    "AGGLOM_CUTOFFS",
     "AssayMeasurement",
     "DEFAULT_FLOOR_TOL",
-    "DEFAULT_REGIME_THRESHOLDS",
-    "DEFAULT_T5_CANDIDATE_THRESHOLDS",
     "DEFAULT_T5_REGIME_CUTOFF_ID",
     "DEFAULT_ZERO_TOL",
     "Entity27Summary",
     "InChILayers",
-    "PRIMARY_CLUSTERING_PREFIX",
+    "REQUIRED_GUARDRAIL_KEYS",
     "StandardizedMol",
     "StandardizedRecord",
     "StereoProfile",
@@ -98,6 +94,7 @@ __all__ = [
     "cluster_butina",
     "cluster_murcko_scaffolds",
     "compute_ari",
+    "compute_censored_pool_quantiles",
     "compute_cross_set_nn_similarity",
     "compute_mean_silhouette",
     "compute_morgan_tanimoto_matrix",
@@ -116,6 +113,7 @@ __all__ = [
     "render_md_table",
     "render_stage1_audit_markdown",
     "render_stage1_clustering_markdown",
+    "resolve_t5_sensitivity_thresholds",
     "run_clustering_method_grid",
     "select_primary_clustering",
     "series_adjacency_stats",

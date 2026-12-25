@@ -126,17 +126,18 @@ tasks:
       threshold_operator: "<="
       threshold_locked: true
       retain_zero_numeric_as_hit: true
-      sensitivity_thresholds:
+      fixed_sensitivity_thresholds:
         - value: 4.5
           label: "late_test_assay_lloq"
         - value: 8.6
           label: "early_train_reporting_lloq"
-        - value: 10.2
-          label: "full_pool_40pct_quantile"
-        - value: 15.6
-          label: "full_pool_50pct_quantile"
         - value: 18.9
           label: "handa_2025_fagerholm_2022_reference"
+      quantile_sensitivity_levels:
+        - quantile: 0.40
+          label: "full_pool_40pct_quantile"
+        - quantile: 0.50
+          label: "full_pool_50pct_quantile"
     expected_non_null_rows:
       train: 3759
       test: 782
@@ -151,7 +152,7 @@ tasks:
       - "OpenADMET-ExpansionRx (Castellanos et al., ChemRxiv 2026, Table 1/2 & Appendix 1) confirms HLM CLint unit mL/min/kg and 280 (5.8%) censored measurements."
       - "Full 1,010 test pool restores 213 '< 4.5' and 15 '> 252.5' records from expansion_data_raw.csv."
       - "Hit cutoff <= 4.5 mL/min/kg is an assay-LLOQ design choice eliminating the E-0021088 cliff (254/1,010 = 25.1% hits; 213/254 = 83.9% left-censored '< 4.5', 41/782 = 5.2% exact)."
-      - "Stage 3 sensitivity: early-train reporting LLOQ <= 8.6 mL/min/kg (374/1,010 = 37.0%, 47 raw '< 8.6' rows in early train, 0 in late test; Castellanos et al. 2026 p. 10), decidable full-pool quantiles above the 25.1% LLOQ floor (40% = 10.2 and 50% = 15.6 mL/min/kg; 10%/15% full-pool quantiles are undecidable below < 4.5), threshold-free Spearman/Kendall ranking on exact 782 plus censored-aware concordance on full 1,010, and empirical med-chem reference <= 18.9 mL/min/kg (561/1,010 = 55.5%, Handa & Bender 2025 Table 1 p. 7 citing Fagerholm 2022 bioRxiv <20-25 uL/min/mg x Tess et al. 2023 Table I 0.945; non-regulatory diagnostic reference only)."
+      - "Stage 3 sensitivity: early-train reporting LLOQ <= 8.6 mL/min/kg (374/1,010 = 37.0%, 47 raw '< 8.6' rows in early train, 0 in late test; Castellanos et al. 2026 p. 10), runtime-computed full-pool quantiles strictly above the 25.1% LLOQ floor (0.40 and 0.50 levels; 0.10/0.15 are undecidable below < 4.5), threshold-free Spearman/Kendall ranking on exact 782 plus censored-aware concordance on full 1,010, and empirical med-chem reference <= 18.9 mL/min/kg (561/1,010 = 55.5%, Handa & Bender 2025 Table 1 p. 7 citing Fagerholm 2022 bioRxiv <20-25 uL/min/mg x Tess et al. 2023 Table I 0.945; non-regulatory diagnostic reference only)."
       - "15 pre-cutoff plain '0' test records are retained as valid low-clearance hits and flagged in private_gt."
       - "Early exact dev split (3,759 rows, 98.7% of 3,807 early assayed; 765/3,759 = 20.4% <= 4.5) stays exclusively in private_gt."
       - "Stage 2 R2 memo: Castellanos et al. (2026, Section 4.4) reports negative R2 for public zero-shot models."

@@ -13,7 +13,6 @@ from typing import Any, Callable, Sequence
 from assayloop import __version__, load_data_paths, load_pilot_tasks
 from assayloop.data import (
     DEFAULT_T5_REGIME_CUTOFF_ID,
-    PRIMARY_CLUSTERING_PREFIX,
     StandardizedMol,
     StandardizedRecord,
     audit_cross_split_overlap,
@@ -211,20 +210,28 @@ def _curate_and_validate_splits(
     }
 
 
+def _extract_clustering_config(tasks_cfg: dict[str, Any]) -> dict[str, Any]:
+    cl_cfg = tasks_cfg["clustering"]
+    return {
+        "primary_family": str(cl_cfg["primary_family"]),
+        "butina_cutoffs": [float(v) for v in cl_cfg["butina_cutoffs"]],
+        "agglom_cutoffs": [float(v) for v in cl_cfg["agglom_cutoffs"]],
+        "guardrails": dict(cl_cfg["guardrails"]),
+    }
+
+
 def _invoke_clustering_grid(
     clustering_grid_fn: Callable[..., Any],
     triples: list[tuple[str, str, str]],
     sim_matrix: list[list[float]],
     clustering_cfg: dict[str, Any],
 ) -> tuple[list[str], list[list[float]], dict[str, dict[str, str]]]:
-    if clustering_grid_fn is run_clustering_method_grid and clustering_cfg:
-        kwargs: dict[str, Any] = {}
-        if "butina_cutoffs" in clustering_cfg:
-            kwargs["butina_cutoffs"] = tuple(float(v) for v in clustering_cfg["butina_cutoffs"])
-        if "agglom_cutoffs" in clustering_cfg:
-            kwargs["agglom_cutoffs"] = tuple(float(v) for v in clustering_cfg["agglom_cutoffs"])
-        return clustering_grid_fn(triples, sim_matrix, **kwargs)
-    return clustering_grid_fn(triples, sim_matrix)
+    return clustering_grid_fn(
+        triples,
+        sim_matrix,
+        butina_cutoffs=tuple(clustering_cfg["butina_cutoffs"]),
+        agglom_cutoffs=tuple(clustering_cfg["agglom_cutoffs"]),
+    )
 
 
 def _run_all_task_clustering(
@@ -235,10 +242,10 @@ def _run_all_task_clustering(
     cross_nn_fn: Callable[..., dict[str, float]],
 ) -> dict[str, Any]:
     t5_cfg = tasks_cfg["tasks"]["t5_openadmet_hlm"]
-    cl_cfg = tasks_cfg.get("clustering", {})
-    default_family = str(cl_cfg.get("primary_family") or PRIMARY_CLUSTERING_PREFIX)
-    t5_family = str(t5_cfg.get("primary_clustering_family") or default_family)
-    guardrails = cl_cfg.get("guardrails")
+    cl_cfg = _extract_clustering_config(tasks_cfg)
+    default_family = cl_cfg["primary_family"]
+    t5_family = str(t5_cfg["primary_clustering_family"])
+    guardrails = cl_cfg["guardrails"]
 
     t1_ord, t1_tri, t1_pairs = _ordered_clustering_items(splits["t1"][0])
     t2_ord, t2_tri, t2_pairs = _ordered_clustering_items(splits["t2"][0])
@@ -302,6 +309,7 @@ def _run_all_task_clustering(
         "t2": (t2_off_map, t2_methods, *_item_nn_dicts(t2_keys, t2_off_sum)),
         "t5": (t5_primary_map, t5_methods, *_item_nn_dicts(t5_keys, t5_full[t5_primary_method])),
         "t5_cross_nn": t5_cross_nn,
+        "clustering_config": cl_cfg,
         "report_sections": {
             "t1_clustering": {
                 "calibration": t1_cal,
@@ -418,13 +426,14 @@ def run_stage1_build(
     isolation = verify_stage1_isolation(paths.root, tasks_cfg)
     pkgs = {label: package_version(dist) for label, dist in _TRACKED_PACKAGES}
     report = {
-        "schema_version": 1,
+        "schema_version": 2,
         "environment": {
             "assayloop_version": __version__,
             "utc_timestamp": datetime.now(timezone.utc).isoformat(),
             "python_version": platform.python_version(),
             "packages": pkgs,
         },
+        "clustering_config": clustered["clustering_config"],
         "raw_manifest": raw_manifest,
         "isolation_verification": isolation,
         **clustered["report_sections"],

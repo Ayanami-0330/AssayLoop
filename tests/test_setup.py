@@ -127,8 +127,11 @@ def test_pilot_tasks_config_matches_protocol() -> None:
     assert t5["optimization"]["threshold_locked"] is True
     assert t5["expected_pool_size"] == 1010
     assert t5["pool_scope"] == "test_full_1010"
-    sens_vals = [float(x["value"]) for x in t5["optimization"]["sensitivity_thresholds"]]
-    assert sens_vals == [4.5, 8.6, 10.2, 15.6, 18.9]
+    fixed_vals = [float(x["value"]) for x in t5["optimization"]["fixed_sensitivity_thresholds"]]
+    q_levels = [float(x["quantile"]) for x in t5["optimization"]["quantile_sensitivity_levels"]]
+    assert fixed_vals == [4.5, 8.6, 18.9]
+    assert q_levels == [0.40, 0.50]
+    assert "sensitivity_thresholds" not in t5["optimization"]
     cl_cfg = cfg["clustering"]
     assert cl_cfg["primary_family"] == "agg_avg_"
     assert cl_cfg["agglom_cutoffs"] == [0.55, 0.60, 0.65, 0.70, 0.75]

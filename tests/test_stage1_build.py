@@ -10,9 +10,9 @@ from typing import Any
 
 import pytest
 
+import assayloop.data.clustering as clustering_mod
 from assayloop import get_repo_root
 from assayloop.data import (
-    AGGLOM_CUTOFFS,
     StandardizedMol,
     StandardizedRecord,
     StereoProfile,
@@ -37,6 +37,13 @@ from assayloop.data import (
     write_t5_dev_train_table,
     write_task_isolated_artifacts,
 )
+
+_TEST_GUARDRAILS = {
+    "max_singleton_fraction": 0.25,
+    "min_size_ge_15_coverage": 0.50,
+    "min_size_ge_15_cluster_count": 5,
+    "max_largest_cluster_fraction": 0.50,
+}
 
 
 def _fake_key(idx: int) -> tuple[str, str, str, str]:
@@ -402,7 +409,16 @@ def test_compute_mean_silhouette_exact_and_edge_cases() -> None:
 
 
 def test_clustering_metrics_and_label_free_selection_invariance() -> None:
-    assert AGGLOM_CUTOFFS == (0.55, 0.60, 0.65, 0.70, 0.75)
+    for removed in (
+        "BUTINA_CUTOFFS",
+        "AGGLOM_CUTOFFS",
+        "PRIMARY_CLUSTERING_PREFIX",
+        "GUARDRAIL_MAX_SINGLETON_FRACTION",
+        "GUARDRAIL_MIN_SIZE15_COVERAGE",
+        "GUARDRAIL_MIN_SIZE15_CLUSTERS",
+        "GUARDRAIL_MAX_LARGEST_FRACTION",
+    ):
+        assert not hasattr(clustering_mod, removed)
     y_true = ["A", "A", "A", "B", "B", "B"]
     assert compute_ari(y_true, ["X", "X", "X", "Y", "Y", "Y"]) == pytest.approx(1.0)
     ext = compute_nmi_and_v_measure(y_true, ["X", "X", "X", "Y", "Y", "Y"])
@@ -462,7 +478,11 @@ def test_clustering_metrics_and_label_free_selection_invariance() -> None:
         "agg_avg_balanced_hi_sil": admissible_hi,
         "agg_comp_d55": {**admissible_hi, "silhouette_score": 0.99},
     }
-    sel = select_primary_clustering(summaries)
+    sel = select_primary_clustering(
+        summaries,
+        candidate_prefix="agg_avg_",
+        guardrails=_TEST_GUARDRAILS,
+    )
     assert sel["candidate_prefix"] == "agg_avg_"
     assert sel["candidate_count"] == 3
     assert sel["selected_method"] == "agg_avg_balanced_hi_sil"
@@ -472,7 +492,18 @@ def test_clustering_metrics_and_label_free_selection_invariance() -> None:
     assert all(row["method"].startswith("agg_avg_") for row in sel["ranking"])
 
     with pytest.raises(ValueError, match="candidate_prefix"):
-        select_primary_clustering(summaries, candidate_prefix="missing_")
+        select_primary_clustering(
+            summaries,
+            candidate_prefix="missing_",
+            guardrails=_TEST_GUARDRAILS,
+        )
+
+    with pytest.raises(KeyError, match="guardrail"):
+        select_primary_clustering(
+            summaries,
+            candidate_prefix="agg_avg_",
+            guardrails={"max_singleton_fraction": 0.25},
+        )
 
     # Deterministic fallback ranks by guardrails passed, then Silhouette, then name.
     fb = select_primary_clustering(
@@ -488,15 +519,18 @@ def test_clustering_metrics_and_label_free_selection_invariance() -> None:
                 "size_ge_15_cluster_count": 4,
                 "silhouette_score": 0.15,
             },
-        }
+        },
+        candidate_prefix="agg_avg_",
+        guardrails=_TEST_GUARDRAILS,
     )
     assert fb["selection_mode"] == "guardrail_fallback"
     assert fb["selected_method"] == "agg_avg_partial_hi"
 
-    # Config-driven guardrails actively override defaults at runtime.
+    # Config-driven guardrails actively control admissibility at runtime.
     custom = select_primary_clustering(
         summaries,
-        guardrails={"min_size_ge_15_cluster_count": 99},
+        candidate_prefix="agg_avg_",
+        guardrails={**_TEST_GUARDRAILS, "min_size_ge_15_cluster_count": 99},
     )
     assert custom["admissible_count"] == 0
     assert custom["guardrail_thresholds"]["min_size_ge_15_cluster_count"] == 99
@@ -510,7 +544,11 @@ def test_clustering_metrics_and_label_free_selection_invariance() -> None:
     assert dist_a["within_series_gate_cluster_count"] == 1
     assert dist_a["zero_hit_large_cluster_count"] == 1
     assert dist_b["within_series_gate_cluster_count"] == 2
-    assert sel == select_primary_clustering(summaries)
+    assert sel == select_primary_clustering(
+        summaries,
+        candidate_prefix="agg_avg_",
+        guardrails=_TEST_GUARDRAILS,
+    )
 
 
 def test_run_stage1_build_cli_end_to_end_fake_chemistry(tmp_path: Path) -> None:
@@ -589,6 +627,12 @@ def test_run_stage1_build_cli_end_to_end_fake_chemistry(tmp_path: Path) -> None:
                         {"repeat_id": 2, "seed": 202},
                         {"repeat_id": 3, "seed": 303},
                     ],
+                },
+                "clustering": {
+                    "primary_family": "agg_avg_",
+                    "butina_cutoffs": [0.30, 0.40, 0.50, 0.60, 0.65],
+                    "agglom_cutoffs": [0.55, 0.60, 0.65, 0.70, 0.75],
+                    "guardrails": _TEST_GUARDRAILS,
                 },
                 "tasks": {
                     "t1_mmp8": {
@@ -689,7 +733,12 @@ def test_run_stage1_build_cli_end_to_end_fake_chemistry(tmp_path: Path) -> None:
     def fake_grid(
         items: list[tuple[str, str, str]],
         sim_matrix: list[list[float]],
+        *,
+        butina_cutoffs: tuple[float, ...],
+        agglom_cutoffs: tuple[float, ...],
     ) -> tuple[list[str], list[list[float]], dict[str, dict[str, str]]]:
+        assert butina_cutoffs == (0.30, 0.40, 0.50, 0.60, 0.65)
+        assert agglom_cutoffs == (0.55, 0.60, 0.65, 0.70, 0.75)
         ordered = sorted(items, key=lambda triple: triple[0])
         keys = [t[0] for t in ordered]
         cmap = {k: f"CL_{idx // 2}" for idx, k in enumerate(keys)}
@@ -715,6 +764,8 @@ def test_run_stage1_build_cli_end_to_end_fake_chemistry(tmp_path: Path) -> None:
         clustering_grid_fn=fake_grid,
         cross_nn_fn=fake_cross_nn,
     )
+    assert out["report"]["schema_version"] == 2
+    assert out["report"]["clustering_config"]["agglom_cutoffs"] == [0.55, 0.60, 0.65, 0.70, 0.75]
     assert out["report"]["isolation_verification"]["status"] == "PASSED"
     assert "blind_selection" in out["report"]["t1_clustering"]
     assert "official_structural" in out["report"]["t1_clustering"]
@@ -747,6 +798,22 @@ def test_run_stage1_build_cli_end_to_end_fake_chemistry(tmp_path: Path) -> None:
     )
     assert out_comp["report"]["t5_selection"]["candidate_prefix"] == "agg_comp_"
     assert out_comp["report"]["t5_selection"]["selected_method"] == "agg_comp_d55"
+
+    # Missing required clustering block raises KeyError with zero silent fallback.
+    cfg_no_cl = tmp_path / "tasks_no_clustering.yaml"
+    cfg_no_cl_payload = json.loads(cfg.read_text(encoding="utf-8"))
+    del cfg_no_cl_payload["clustering"]
+    cfg_no_cl.write_text(json.dumps(cfg_no_cl_payload), encoding="utf-8")
+    with pytest.raises(KeyError, match="clustering"):
+        mod.run_stage1_build(
+            data_root=tmp_path / "AssayLoop_Data",
+            verify_manifest=False,
+            tasks_config_path=cfg_no_cl,
+            standardizer_fn=fake_std,
+            sim_matrix_fn=fake_sim,
+            clustering_grid_fn=fake_grid,
+            cross_nn_fn=fake_cross_nn,
+        )
 
 
 def test_rdkit_scipy_safeguards_squareform_murcko_and_order_invariance() -> None:

@@ -15,6 +15,11 @@ def _ratio(val: float | None, suffix: str = "x", digits: int = 2) -> str:
     return "n/a" if val is None else f"{val:.{digits}f}{suffix}"
 
 
+def _fmt_cutoff(val: float) -> str:
+    text = f"{float(val):.4f}".rstrip("0")
+    return f"{text}0" if text.endswith(".") else text
+
+
 def _escape_md_cell(value: Any) -> str:
     return str(value).replace("|", r"\|")
 
@@ -260,6 +265,7 @@ def _render_t5_sections(
     x_ov: dict[str, Any],
     cens: dict[str, Any],
     reg: dict[str, Any],
+    thr_meta: dict[str, Any] | None = None,
 ) -> list[str]:
     pools = cens["distributions"]
     lines = ["", "## 4. T5 Cross-Split InChIKey Overlap (Early Train vs. Late Test)", ""]
@@ -307,7 +313,7 @@ def _render_t5_sections(
     )
     reg_rows = [
         [
-            f"{r7['threshold']:.1f}",
+            _fmt_cutoff(r7["threshold"]),
             f"{r7['pre_hits']}/{r7['pre_total']} ({_pct(r7['pre_rate'])})",
             f"{r7['post_hits']}/{r7['post_total']} ({_pct(r7['post_rate'])})",
             _ratio(r7["pre_to_post_ratio"]),
@@ -354,7 +360,7 @@ def _render_t5_sections(
     lines.append("")
     thr_rows = [
         [
-            f"{a10['threshold']:.1f}",
+            _fmt_cutoff(a10["threshold"]),
             f"{a10['hit_count']}/{a10['total_count']} ({_pct(a10['hit_rate'])})",
             f"{a10['random_expected_hits_at_40']:.2f}",
             a10["undecidable_count"],
@@ -384,6 +390,17 @@ def _render_t5_sections(
             ["r", "r", "r", "r", "r", "r", "r"],
         )
     )
+    if thr_meta and thr_meta.get("runtime_quantiles"):
+        q_desc = ", ".join(
+            f"q={item['quantile']:.2f} -> {_fmt_cutoff(item['value'])}"
+            for item in thr_meta["runtime_quantiles"]
+        )
+        lines.extend(
+            [
+                "",
+                f"- Runtime full-pool sensitivity quantiles (exact precision): {q_desc}.",
+            ]
+        )
     lines.extend(
         [
             "",
@@ -441,6 +458,7 @@ def render_stage1_audit_markdown(report: dict[str, Any]) -> str:
             report["t5_cross_split_overlap"],
             report["t5_zeros_and_censoring"],
             report["t5_regime_shift"],
+            report.get("t5_sensitivity_thresholds"),
         )
     )
     lines.extend(["", "## 7. T1 & T2 Lower-Limit Pileup (~4.0)", ""])

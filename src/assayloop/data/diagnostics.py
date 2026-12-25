@@ -13,8 +13,6 @@ from assayloop.utils.common import parse_numeric_id
 DEFAULT_ZERO_TOL = 1e-12
 DEFAULT_FLOOR_TOL = 1e-9
 DEFAULT_T5_REGIME_CUTOFF_ID = "E-0021088"
-DEFAULT_T5_CANDIDATE_THRESHOLDS = (4.5, 8.6, 10.2, 15.6, 18.9)
-DEFAULT_REGIME_THRESHOLDS = (4.5, 8.6, 10.2, 15.6, 18.9)
 _QUANTILES = (
     ("min", 0.0),
     ("p05", 0.05),
@@ -67,7 +65,81 @@ def _linear_percentile(sorted_vals: Sequence[float], q: float) -> float:
         return float(sorted_vals[0])
     pos = q * (len(sorted_vals) - 1)
     lo, hi = math.floor(pos), math.ceil(pos)
-    return float(sorted_vals[lo] * (1.0 - (pos - lo)) + sorted_vals[hi] * (pos - lo))
+    return float(sorted_vals[lo] + (pos - lo) * (sorted_vals[hi] - sorted_vals[lo]))
+
+
+def compute_censored_pool_quantiles(
+    measurements: Sequence[AssayMeasurement],
+    quantile_levels: Sequence[float],
+) -> list[dict[str, Any]]:
+    """Compute exact full-precision quantiles strictly inside the uncensored interior."""
+    n_total = len(measurements)
+    if n_total == 0:
+        raise ValueError("measurements must be non-empty.")
+    left_censored = [m for m in measurements if m.modifier == "<"]
+    right_censored = [m for m in measurements if m.modifier == ">"]
+    exact_sorted = sorted(m.numeric_value for m in measurements if m.is_exact)
+    n_left = len(left_censored)
+    n_right = len(right_censored)
+    max_left_bound = max((m.numeric_value for m in left_censored), default=None)
+    min_right_bound = min((m.numeric_value for m in right_censored), default=None)
+
+    ordered: list[tuple[float, bool]] = [
+        (float("-inf"), False) for _ in range(n_left)
+    ]
+    ordered.extend((val, True) for val in exact_sorted)
+    ordered.extend((float("inf"), False) for _ in range(n_right))
+
+    results: list[dict[str, Any]] = []
+    for q in quantile_levels:
+        qf = float(q)
+        if not 0.0 < qf < 1.0:
+            raise ValueError(f"Quantile level {qf} must lie strictly in (0, 1).")
+        pos = qf * (n_total - 1)
+        lo, hi = math.floor(pos), math.ceil(pos)
+        lo_val, lo_exact = ordered[lo]
+        hi_val, hi_exact = ordered[hi]
+        if not (lo_exact and hi_exact):
+            raise ValueError(
+                f"Quantile {qf:.2f} falls in the censored boundary zone "
+                f"(left_censored={n_left}/{n_total}, right_censored={n_right}/{n_total})."
+            )
+        threshold = float(lo_val + (pos - lo) * (hi_val - lo_val))
+        if max_left_bound is not None and (
+            lo_val < max_left_bound or hi_val < max_left_bound
+        ):
+            raise ValueError(
+                f"Quantile {qf:.2f} brackets ({lo_val:.4f}, {hi_val:.4f}) below "
+                f"left-censoring bound {max_left_bound} and is undecidable."
+            )
+        if min_right_bound is not None and (
+            lo_val > min_right_bound or hi_val > min_right_bound
+        ):
+            raise ValueError(
+                f"Quantile {qf:.2f} brackets ({lo_val:.4f}, {hi_val:.4f}) above "
+                f"right-censoring bound {min_right_bound} and is undecidable."
+            )
+        results.append({"quantile": qf, "value": threshold})
+    return results
+
+
+def resolve_t5_sensitivity_thresholds(
+    test_full_records: Sequence[StandardizedRecord],
+    *,
+    fixed_thresholds: Sequence[float],
+    quantile_levels: Sequence[float],
+) -> tuple[tuple[float, ...], list[dict[str, Any]]]:
+    """Combine config fixed thresholds with runtime full-precision pool quantiles."""
+    if not fixed_thresholds:
+        raise ValueError("fixed_thresholds must be non-empty.")
+    measurements = [rec.measurement for rec in test_full_records]
+    computed = (
+        compute_censored_pool_quantiles(measurements, quantile_levels)
+        if quantile_levels
+        else []
+    )
+    combined = sorted({float(v) for v in fixed_thresholds} | {r["value"] for r in computed})
+    return tuple(combined), computed
 
 
 def _evaluate_thresholds(
@@ -190,12 +262,14 @@ def audit_t5_censoring_and_thresholds(
     train_records: Sequence[StandardizedRecord],
     test_full_records: Sequence[StandardizedRecord],
     test_ml_ready_records: Sequence[StandardizedRecord],
+    candidate_thresholds: Sequence[float],
     id_col: str = "Molecule Name",
     target_col: str = "HLM CLint",
     zero_tol: float = DEFAULT_ZERO_TOL,
-    candidate_thresholds: Sequence[float] = DEFAULT_T5_CANDIDATE_THRESHOLDS,
 ) -> dict[str, Any]:
     """Build 2D censoring cross-tab, trace zero values via curated records, and compare pools."""
+    if not candidate_thresholds:
+        raise ValueError("candidate_thresholds must be non-empty.")
     train_map = _index_unique_rows(train_rows, id_col, target_col, source_name="t5_train")
     test_map = _index_unique_rows(test_rows, id_col, target_col, source_name="t5_test")
     raw_map = _index_unique_rows(raw_rows, id_col, target_col, source_name="t5_raw")
@@ -274,10 +348,12 @@ def audit_t5_regime_shift(
     test_ml_ready_records: Sequence[StandardizedRecord],
     test_full_records: Sequence[StandardizedRecord],
     *,
+    thresholds: Sequence[float],
     cutoff_id: str = DEFAULT_T5_REGIME_CUTOFF_ID,
-    thresholds: Sequence[float] = DEFAULT_REGIME_THRESHOLDS,
 ) -> dict[str, Any]:
     """Compare pre- vs post-cutoff hit rates across the 782 subset and full 1,010 test pool."""
+    if not thresholds:
+        raise ValueError("thresholds must be non-empty.")
     cutoff_num = parse_numeric_id(cutoff_id)
 
     def _compare(records: Sequence[StandardizedRecord]) -> dict[str, Any]:
