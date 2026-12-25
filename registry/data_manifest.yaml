@@ -1,6 +1,6 @@
 # Immutable SHA-256 manifest for raw pilot dataset files stored in Google Drive
 # Relative paths are anchored at <ASSAYLOOP_DATA_ROOT>/raw/
-# Local read-only provenance: D:\Agentic DD\Benchmark构建\01_主力拆数据包\
+# Source bundle: read-only exports from RetroDMTA and OpenADMET-ExpansionRx
 
 manifest_version: 1
 pilot_files:

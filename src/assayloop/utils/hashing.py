@@ -5,8 +5,11 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from assayloop.config import get_repo_root, load_yaml
+
+ManifestStatus = Literal["OK", "MISSING", "SIZE_MISMATCH", "HASH_MISMATCH"]
 
 
 def sha256_file(path: Path | str, chunk_size: int = 65536) -> str:
@@ -27,7 +30,7 @@ class ManifestCheckResult:
     actual_sha256: str | None
     expected_bytes: int
     actual_bytes: int | None
-    status: str  # "OK" | "MISSING" | "HASH_MISMATCH" | "SIZE_MISMATCH"
+    status: ManifestStatus
 
     @property
     def ok(self) -> bool:
@@ -46,9 +49,13 @@ def verify_data_manifest(
         else get_repo_root() / "registry" / "data_manifest.yaml"
     )
     manifest = load_yaml(mf_path)
+    entries = manifest.get("pilot_files")
+    if not isinstance(entries, list) or not entries:
+        raise ValueError(f"Manifest {mf_path} must define a non-empty 'pilot_files' list.")
+
     results: list[ManifestCheckResult] = []
 
-    for entry in manifest.get("pilot_files", []):
+    for entry in entries:
         rel_path = entry["rel_path"]
         target = raw_root / rel_path
         expected_sha = entry["sha256"].lower()
@@ -71,10 +78,10 @@ def verify_data_manifest(
         actual_bytes = target.stat().st_size
         actual_sha = sha256_file(target)
 
-        if actual_sha != expected_sha:
+        if actual_bytes != expected_bytes:
+            status: ManifestStatus = "SIZE_MISMATCH"
+        elif actual_sha != expected_sha:
             status = "HASH_MISMATCH"
-        elif actual_bytes != expected_bytes:
-            status = "SIZE_MISMATCH"
         else:
             status = "OK"
 

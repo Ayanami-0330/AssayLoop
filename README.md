@@ -10,9 +10,9 @@ AssayLoop is a controlled replay benchmark for evaluating iterative, wet-lab-fee
 
 ## Architecture: Code in GitHub, Data & Artifacts in Google Drive, Compute in Colab
 
-- **Code & Configs (GitHub)**: All reusable logic lives in `src/assayloop/`, declarative parameters in `configs/`, CLI entrypoints in `scripts/`, and paper-grade audit manifests in `registry/`.
-- **Thin Colab Launchers (`notebooks/`)**: Notebooks only mount Drive, pull the latest repo into Colab's ephemeral disk, and invoke `scripts/`.
-- **Data Isolation (Google Drive `AssayLoop_Data/`)**: Raw datasets, private ground truth (`private_gt/`), and heavy pre-run tool outputs (`tool_outputs/`) never enter Git. Public candidate pools (`processed/`) and evaluator ground truth (`private_gt/`) are physically separated from Day 1.
+- **Code & Configs (GitHub)**: Reusable library logic lives in `src/assayloop/`, declarative parameters in `configs/`, CLI entrypoints in `scripts/`, and paper-grade audit manifests in `registry/`.
+- **Thin Colab Launchers (`notebooks/`)**: Notebooks mount Google Drive, sync the latest repository into Colab's ephemeral disk, and invoke `scripts/`.
+- **Data Isolation (Google Drive `AssayLoop_Data/`)**: Git tracks only code, configs, scripts, and audit registries. Raw datasets, private ground truth (`private_gt/`), and pre-run tool outputs (`tool_outputs/`) reside exclusively in Google Drive, with agent-visible pools (`processed/`) physically separated from evaluator ground truth (`private_gt/`) from Day 1.
 
 ## Repository Layout
 
@@ -39,7 +39,7 @@ AssayLoop/
 ├── notebooks/
 │   └── 00_colab_bootstrap.ipynb    # Thin Stage 0 Colab verification launcher
 └── tests/
-    └── test_setup.py               # Automated smoke tests
+    └── test_setup.py               # Automated smoke & isolation tests
 ```
 
 ## Quickstart (Local Verification)

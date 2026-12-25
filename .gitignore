@@ -224,15 +224,17 @@ __marimo__/
 
 # ==============================================================================
 # AssayLoop: Benchmark Data, Private Ground Truth & Heavy Artifact Isolation
-# Never commit raw datasets, private ground-truth mappings, or tool outputs.
+# Keep raw datasets, private ground-truth mappings, reports, and tool outputs out of Git.
 # ==============================================================================
 /local_staging/
 /.local_docs/
 /data/
+/raw/
 /processed/
 /tool_outputs/
 /receptors/
 /runs/
+/reports/
 private_gt/
 *.csv
 *.tsv

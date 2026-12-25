@@ -14,8 +14,9 @@ directories:
   runs: runs
   reports: reports
 
-# Explicit visibility boundary enforced by the Stage 4 evaluator sandbox.
-# Anything listed under evaluator_only must NEVER be mounted or exposed to agents.
+# Explicit visibility boundary enforced by AssayLoop config validation and the Stage 4 sandbox.
+# Directories listed under agent_visible are mounted read-only into the agent sandbox.
+# Directories listed under evaluator_only stay strictly inside the evaluator host process.
 visibility:
   agent_visible:
     - processed

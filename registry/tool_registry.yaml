@@ -2,7 +2,7 @@
 # Follows AstaBench (ICLR 2026), TDC Audit (JCIM 2026), MAGI Table S1, and
 # two_week_technical_framework.md Section 2.3-2.4.
 #
-# Every candidate tool—whether admitted or excluded—must be recorded here with
+# Every candidate tool—whether admitted or excluded—is recorded here with
 # reproducible version pinning, checksums, leakage audit, and uncached runtime.
 
 registry_version: 1
@@ -26,7 +26,7 @@ schema_notes:
     - decision_notes
 
 layer1_free_analysis:
-  status: planned_stage2
+  status: planned
   packages:
     - rdkit
     - openbabel
