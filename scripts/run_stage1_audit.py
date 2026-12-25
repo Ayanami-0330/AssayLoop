@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import importlib.metadata
 import json
 import platform
@@ -23,7 +22,8 @@ from assayloop.data import (
     audit_t5_regime_shift,
     audit_target_pileup,
     curate_records,
-    parse_assay_measurement,
+    load_potency_task_rows,
+    load_t5_task_rows,
     render_stage1_audit_markdown,
     standardize_smiles_chembl,
     summarize_racemate_triplets,
@@ -46,121 +46,24 @@ def _pkg_ver(name: str) -> str:
         return "not_installed"
 
 
-def _read_csv(path: Path) -> list[dict[str, str]]:
-    with path.open("r", encoding="utf-8-sig", newline="") as handle:
-        return [
-            {k: ("" if v is None else v) for k, v in row.items()}
-            for row in csv.DictReader(handle)
-        ]
-
-
-def _extract_measured_rows(
-    csv_rows: list[dict[str, str]],
-    id_col: str,
-    smiles_col: str,
-    target_col: str,
-    series_col: str | None = None,
-    date_col: str | None = None,
-) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    for idx, row in enumerate(csv_rows):
-        raw_t = row.get(target_col, "").strip()
-        if not raw_t:
-            continue
-        series_id = (row.get(series_col) or "").strip() or None if series_col else None
-        date_val = (row.get(date_col) or "").strip() or None if date_col else None
-        rows.append(
-            {
-                "row_index": idx,
-                "record_id": row.get(id_col, f"ROW_{idx}").strip(),
-                "raw_smiles": row.get(smiles_col, ""),
-                "measurement": parse_assay_measurement(raw_t),
-                "series_id": series_id,
-                "date": date_val,
-            }
-        )
-    return rows
-
-
 def _load_and_audit_potency_task(
     raw_dir: Path,
     cfg: dict[str, Any],
     split_name: str,
     std_fn: Callable[[str | None], StandardizedMol],
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-    csv_rows = _read_csv(raw_dir / cfg["raw_files"]["main"])
-    expected_rows = int(cfg["expected_raw_rows"])
-    if len(csv_rows) != expected_rows:
-        raise ValueError(f"{split_name} expected {expected_rows} rows, got {len(csv_rows)}.")
-    cols = cfg["columns"]
+    extracted = load_potency_task_rows(raw_dir, cfg, split_name)
     opt = cfg["optimization"]
-    extracted = _extract_measured_rows(
-        csv_rows,
-        cols["id"],
-        cols["smiles"],
-        cols["target"],
-        cols["official_series"],
-        cols["date"],
-    )
     recs = curate_records(extracted, standardizer_fn=std_fn)
     report, _ = audit_split_records(
         recs,
         split_name=split_name,
-        hit_threshold=opt["provisional_hit_threshold"],
+        hit_threshold=opt["hit_threshold"],
         threshold_operator=opt["threshold_operator"],
     )
     pileup = audit_target_pileup(recs, target_value=4.0)
     triplets = summarize_racemate_triplets(report["ambiguous_collision_14_groups"])
     return report, pileup, triplets
-
-
-def _extract_t5_full_test_rows(
-    test_csv: list[dict[str, str]],
-    raw_csv: list[dict[str, str]],
-    id_col: str,
-    smiles_col: str,
-    target_col: str,
-    expected_exact: int,
-) -> list[dict[str, Any]]:
-    raw_by_id: dict[str, str] = {}
-    for row in raw_csv:
-        rid = row.get(id_col, "").strip()
-        if not rid or rid in raw_by_id:
-            raise ValueError(f"Invalid or duplicate Molecule Name '{rid}' in t5_raw.")
-        raw_by_id[rid] = row.get(target_col, "").strip()
-    seen: set[str] = set()
-    rows: list[dict[str, Any]] = []
-    exact_count = 0
-    censored_count = 0
-    for idx, row in enumerate(test_csv):
-        rid = row.get(id_col, "").strip()
-        if not rid or rid in seen:
-            raise ValueError(f"Invalid or duplicate Molecule Name '{rid}' in t5_test.")
-        seen.add(rid)
-        split_val = row.get(target_col, "").strip()
-        raw_val = raw_by_id.get(rid, "")
-        if split_val:
-            meas = parse_assay_measurement(split_val)
-            exact_count += 1
-        elif raw_val.startswith(("<", ">")):
-            meas = parse_assay_measurement(raw_val)
-            censored_count += 1
-        else:
-            continue
-        rows.append(
-            {
-                "row_index": idx,
-                "record_id": rid,
-                "raw_smiles": row.get(smiles_col, ""),
-                "measurement": meas,
-            }
-        )
-    if exact_count != expected_exact or len(rows) != exact_count + censored_count:
-        raise ValueError(
-            f"T5 full test pool mismatch: expected {expected_exact} exact, "
-            f"got {exact_count} exact + {censored_count} censored."
-        )
-    return rows
 
 
 def _verify_manifest_if_enabled(raw_dir: Path, enabled: bool) -> dict[str, Any]:
@@ -201,25 +104,9 @@ def run_stage1_audit(
 
     t5_cfg = tasks["t5_openadmet_hlm"]
     c_id = t5_cfg["columns"]["id"]
-    c_smi = t5_cfg["columns"]["smiles"]
     c_tgt = t5_cfg["columns"]["target"]
-    t5_tr_csv = _read_csv(paths.raw / t5_cfg["raw_files"]["train"])
-    t5_te_csv = _read_csv(paths.raw / t5_cfg["raw_files"]["test"])
-    t5_rw_csv = _read_csv(paths.raw / t5_cfg["raw_files"]["raw_with_modifiers"])
-
-    t5_tr_rows = _extract_measured_rows(t5_tr_csv, c_id, c_smi, c_tgt)
-    expected_train = int(t5_cfg["expected_non_null_rows"]["train"])
-    if len(t5_tr_rows) != expected_train:
-        raise ValueError(
-            f"T5 train row count mismatch: expected {expected_train}, got {len(t5_tr_rows)}."
-        )
-    t5_te_full_rows = _extract_t5_full_test_rows(
-        t5_te_csv,
-        t5_rw_csv,
-        c_id,
-        c_smi,
-        c_tgt,
-        int(t5_cfg["expected_non_null_rows"]["test"]),
+    t5_tr_rows, t5_te_full_rows, t5_tr_csv, t5_te_csv, t5_rw_csv = load_t5_task_rows(
+        paths.raw, t5_cfg
     )
     t5_tr_recs = curate_records(t5_tr_rows, standardizer_fn=standardizer_fn)
     t5_te_full_recs = curate_records(t5_te_full_rows, standardizer_fn=standardizer_fn)

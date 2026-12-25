@@ -1,4 +1,4 @@
-"""Stage 0 verification tests for configuration, ground-truth isolation, manifest hashing, and CLI scripts."""
+"""Stage 0 tests for config, ground-truth isolation, manifest hashing, and CLI scripts."""
 
 from __future__ import annotations
 
@@ -17,7 +17,9 @@ from assayloop.utils.hashing import sha256_file, verify_data_manifest
 
 def _load_script_module(script_name: str) -> ModuleType:
     script_path = get_repo_root() / "scripts" / script_name
-    spec = importlib.util.spec_from_file_location(f"assayloop_script_{script_path.stem}", script_path)
+    spec = importlib.util.spec_from_file_location(
+        f"assayloop_script_{script_path.stem}", script_path
+    )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -105,13 +107,26 @@ def test_pilot_tasks_config_matches_protocol() -> None:
     assert proto["batch_size"] == 8
     assert proto["total_budget"] == 40
     assert set(proto["feedback_conditions"]) == {"round_by_round", "first_only", "no_feedback"}
+    assert [spec["seed"] for spec in proto["repeat_seeds"]] == [101, 202, 303]
+    assert [spec["repeat_id"] for spec in proto["repeat_seeds"]] == [1, 2, 3]
 
     tasks = cfg["tasks"]
     assert set(tasks.keys()) == {"t1_mmp8", "t2_fxa", "t5_openadmet_hlm"}
     assert tasks["t1_mmp8"]["optimization"]["direction"] == "higher"
+    assert tasks["t1_mmp8"]["optimization"]["hit_threshold"] == 8.5
+    assert tasks["t1_mmp8"]["optimization"]["threshold_locked"] is True
+    assert tasks["t1_mmp8"]["expected_pool_size"] == 430
     assert tasks["t2_fxa"]["optimization"]["direction"] == "higher"
-    assert tasks["t5_openadmet_hlm"]["optimization"]["direction"] == "lower"
-    assert tasks["t5_openadmet_hlm"]["optimization"]["unit"] == "mL/min/kg"
+    assert tasks["t2_fxa"]["optimization"]["hit_threshold"] == 8.5
+    assert tasks["t2_fxa"]["optimization"]["threshold_locked"] is True
+    assert tasks["t2_fxa"]["expected_pool_size"] == 1015
+    t5 = tasks["t5_openadmet_hlm"]
+    assert t5["optimization"]["direction"] == "lower"
+    assert t5["optimization"]["unit"] == "mL/min/kg"
+    assert t5["optimization"]["hit_threshold"] == 4.5
+    assert t5["optimization"]["threshold_locked"] is True
+    assert t5["expected_pool_size"] == 1010
+    assert t5["pool_scope"] == "test_full_1010"
 
 
 def test_data_manifest_schema_and_all_statuses(tmp_path: Path) -> None:

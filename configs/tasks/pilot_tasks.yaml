@@ -11,6 +11,14 @@ protocol:
     - round_by_round
     - first_only
     - no_feedback
+  repeat_seeds:
+    - repeat_id: 1
+      seed: 101
+    - repeat_id: 2
+      seed: 202
+    - repeat_id: 3
+      seed: 303
+  cand_id_pattern: "{prefix}_R{repeat_id}_{pos:04d}"
   # Risk 5: decide before Stage 4 sandbox freeze whether agents also rank remaining
   # untested molecules after Round 5.
   post_round5_rerank: TBD
@@ -18,6 +26,7 @@ protocol:
 tasks:
   t1_mmp8:
     code: T1
+    cand_id_prefix: T1
     display_name: "RetroDMTA · MMP8"
     domain: potency
     source_package: RetroDMTA
@@ -33,17 +42,22 @@ tasks:
       direction: higher
       metric_name: pIC50
       unit: "-log10(M)"
-      provisional_hit_threshold: 8.5
+      hit_threshold: 8.5
       threshold_operator: ">="
-      threshold_locked: false
+      threshold_locked: true
     expected_raw_rows: 430
+    expected_pool_size: 430
+    expected_hits: 49
+    primary_grouping_source: official_series
     special_notes:
       - "Active site contains catalytic Zn2+ and structural Ca2+ ions (Risk 2)."
-      - "H1 check needed: Sanofi 2002-2012 PDB IDs to exclude & confirm if pIC50=4.0 is assay floor."
-      - "Select independent high-resolution holo crystal structure; strip PDB ID / target headers."
+      - "Stage 1 verified 114/430 records near pIC50=4.0 (110/114 in Pyrimidine_bisamide)."
+      - "Stage 2 memo: 123/430 entities have unspecified chirality; enumerate isomers (maxIsomers=8)."
+      - "H1 pending: exclude Sanofi 2002-2012 PDB IDs when choosing independent holo crystal."
 
   t2_fxa:
     code: T2
+    cand_id_prefix: T2
     display_name: "RetroDMTA · FXa"
     domain: potency
     source_package: RetroDMTA
@@ -59,20 +73,27 @@ tasks:
       direction: higher
       metric_name: pKi
       unit: "-log10(M)"
-      provisional_hit_threshold: 8.5
+      hit_threshold: 8.5
       threshold_operator: ">="
-      threshold_locked: false
+      threshold_locked: true
     expected_raw_rows: 1015
+    expected_pool_size: 1015
+    expected_hits: 80
+    primary_grouping_source: official_series
     special_notes:
       - "15 official chemical series including 7 zero-hit series and high-yield small series."
-      - "H1 check needed: Sanofi 2002-2012 PDB IDs to exclude when selecting holo receptor."
+      - "Stage 1 verified 5/1015 records at exact pKi=4.0."
+      - "Stage 2 memo: 105/1015 entities have unspecified chirality; enumerate isomers (maxIsomers=8)."
+      - "H1 pending: exclude Sanofi 2002-2012 PDB IDs when selecting independent holo receptor."
       - "Multi-objective DScore (pKi/LogD/Solubility 3:1:1) reserved for Phase 2 extension."
 
   t5_openadmet_hlm:
     code: T5
+    cand_id_prefix: T5
     display_name: "OpenADMET–ExpansionRx · HLM CLint"
     domain: admet_metabolism
     source_package: OpenADMET-ExpansionRx
+    pool_scope: test_full_1010
     raw_files:
       train: "t5_openadmet_hlm/expansion_data_train.csv"
       test: "t5_openadmet_hlm/expansion_data_test.csv"
@@ -87,13 +108,21 @@ tasks:
       direction: lower
       metric_name: "HLM CLint"
       unit: "mL/min/kg"
-      provisional_hit_threshold: null
+      hit_threshold: 4.5
       threshold_operator: "<="
-      threshold_locked: false
+      threshold_locked: true
+      retain_zero_numeric_as_hit: true
     expected_non_null_rows:
       train: 3759
       test: 782
+    expected_censored_test_rows: 228
+    expected_early_censored_train_rows: 48
+    expected_pool_size: 1010
+    expected_hits: 254
+    primary_grouping_source: algorithmic_calibrated
     special_notes:
-      - "README confirms unit is mL/min/kg; raw CSV includes out-of-range modifiers."
-      - "Risk 3 / H2: inspect the 15 zero values in test set against expansion_data_raw.csv & paper to lock hit threshold."
-      - "Risk 2: if zero-shot public ADMET tools perform near random, consider adding an early-split-only (3,759 train) historical model."
+      - "Full 1,010 test pool restores 213 '< 4.5' and 15 '> 252.5' records from expansion_data_raw.csv."
+      - "Hit threshold <= 4.5 mL/min/kg eliminates the E-0021088 assay reporting cliff (254/1,010 hits)."
+      - "15 pre-cutoff plain '0' test records are retained as valid low-clearance hits and flagged in private_gt."
+      - "Early exact dev split (3,759 rows, 98.7% of 3,807 early assayed) stays exclusively in private_gt."
+      - "Stage 3 memo: freeze uniform B3 handling of '< 4.5' and '> 252.5'; Stage 4 returns literal strings."

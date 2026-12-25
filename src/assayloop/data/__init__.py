@@ -1,4 +1,4 @@
-"""Stage 1: ChEMBL RDKit standardization, two-layer InChIKey audit, diagnostics, and reporting."""
+"""Stage 1: ChEMBL RDKit standardization, audit, isolation builder, and backend clustering."""
 
 from assayloop.data.audit import (
     Entity27Summary,
@@ -19,6 +19,24 @@ from assayloop.data.chemistry import (
     parse_standard_inchi_layers,
     standardize_smiles_chembl,
 )
+from assayloop.data.clustering import (
+    cluster_agglomerative_tanimoto,
+    cluster_butina,
+    cluster_murcko_scaffolds,
+    compute_ari,
+    compute_cross_set_nn_similarity,
+    compute_morgan_tanimoto_matrix,
+    compute_nmi_and_v_measure,
+    prepare_distance_matrix,
+    run_clustering_method_grid,
+    select_primary_t5_clustering,
+    summarize_cluster_hit_distribution,
+    summarize_similarity_quantiles,
+    summarize_structural_partition,
+    to_lower_triangular_dists,
+    to_upper_triangular_dists,
+)
+from assayloop.data.clustering_reporting import render_stage1_clustering_markdown
 from assayloop.data.diagnostics import (
     DEFAULT_FLOOR_TOL,
     DEFAULT_REGIME_THRESHOLDS,
@@ -30,7 +48,25 @@ from assayloop.data.diagnostics import (
     audit_target_pileup,
     summarize_racemate_triplets,
 )
-from assayloop.data.reporting import render_stage1_audit_markdown
+from assayloop.data.loaders import (
+    extract_measured_rows,
+    extract_t5_full_test_rows,
+    load_potency_task_rows,
+    load_t5_task_rows,
+    read_csv_rows,
+)
+from assayloop.data.pool_builder import (
+    assert_unique_inchikey_27,
+    build_anonymized_repeats,
+    derive_repeat_seed,
+    series_adjacency_stats,
+    spearman_rank_corr,
+    verify_stage1_isolation,
+    write_artifact_manifest,
+    write_t5_dev_train_table,
+    write_task_isolated_artifacts,
+)
+from assayloop.data.reporting import render_md_table, render_stage1_audit_markdown
 
 __all__ = [
     "AssayMeasurement",
@@ -44,18 +80,49 @@ __all__ = [
     "StandardizedMol",
     "StandardizedRecord",
     "StereoProfile",
+    "assert_unique_inchikey_27",
     "audit_cross_split_overlap",
     "audit_split_records",
     "audit_t5_censoring_and_thresholds",
     "audit_t5_regime_shift",
     "audit_target_pileup",
+    "build_anonymized_repeats",
     "classify_14_group_entities",
     "classify_stereoisomer_pair",
+    "cluster_agglomerative_tanimoto",
+    "cluster_butina",
+    "cluster_murcko_scaffolds",
+    "compute_ari",
+    "compute_cross_set_nn_similarity",
+    "compute_morgan_tanimoto_matrix",
+    "compute_nmi_and_v_measure",
     "curate_records",
+    "derive_repeat_seed",
+    "extract_measured_rows",
+    "extract_t5_full_test_rows",
+    "load_potency_task_rows",
+    "load_t5_task_rows",
     "parse_assay_measurement",
     "parse_inchikey_blocks",
     "parse_standard_inchi_layers",
+    "prepare_distance_matrix",
+    "read_csv_rows",
+    "render_md_table",
     "render_stage1_audit_markdown",
+    "render_stage1_clustering_markdown",
+    "run_clustering_method_grid",
+    "select_primary_t5_clustering",
+    "series_adjacency_stats",
+    "spearman_rank_corr",
     "standardize_smiles_chembl",
+    "summarize_cluster_hit_distribution",
     "summarize_racemate_triplets",
+    "summarize_similarity_quantiles",
+    "summarize_structural_partition",
+    "to_lower_triangular_dists",
+    "to_upper_triangular_dists",
+    "verify_stage1_isolation",
+    "write_artifact_manifest",
+    "write_t5_dev_train_table",
+    "write_task_isolated_artifacts",
 ]

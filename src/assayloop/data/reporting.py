@@ -24,11 +24,12 @@ def _escape_md_cell(value: Any) -> str:
     return str(value).replace("|", r"\|")
 
 
-def _render_md_table(
+def render_md_table(
     headers: Sequence[str],
     rows: Sequence[Sequence[Any]],
     alignments: Sequence[str] | None = None,
 ) -> list[str]:
+    """Render a GFM Markdown table with pipe escaping across headers and body cells."""
     align = list(alignments) if alignments else ["---"] * len(headers)
     sep_map = {"l": "---", "r": "---:", "c": ":---:", "---": "---"}
     lines = [
@@ -210,7 +211,7 @@ def _render_ledger_sections(sp: dict[str, Any], rac: dict[str, Any]) -> list[str
 
     lines = ["## 二、两层守恒清洗总账", ""]
     lines.extend(
-        _render_md_table(
+        render_md_table(
             [
                 "数据集",
                 "总行数",
@@ -227,7 +228,7 @@ def _render_ledger_sections(sp: dict[str, Any], rac: dict[str, Any]) -> list[str
     )
     lines.append("")
     lines.extend(
-        _render_md_table(
+        render_md_table(
             [
                 "数据集",
                 "唯一27位(M)",
@@ -245,7 +246,7 @@ def _render_ledger_sections(sp: dict[str, Any], rac: dict[str, Any]) -> list[str
     )
     lines.extend(["", "## 三、全池立体完整度与阶段 2 3D 对接影响", ""])
     lines.extend(
-        _render_md_table(
+        render_md_table(
             [
                 "数据集",
                 "无手性",
@@ -286,7 +287,7 @@ def _render_t5_sections(
         for label, ov in overlap_pairs
     ]
     lines.extend(
-        _render_md_table(
+        render_md_table(
             [
                 "对比组合",
                 "训练实体",
@@ -321,7 +322,7 @@ def _render_t5_sections(
         )
     ]
     lines.extend(
-        _render_md_table(
+        render_md_table(
             [
                 "切线(≤)",
                 "782前期",
@@ -344,7 +345,7 @@ def _render_t5_sections(
         for rk, cnts in cens["censoring_matrix"].items()
     ]
     lines.extend(
-        _render_md_table(
+        render_md_table(
             ["归属 | 状态", *cols, "行合计"],
             matrix_rows,
             ["l", *["r"] * (len(cols) + 1)],
@@ -369,7 +370,7 @@ def _render_t5_sections(
         )
     ]
     lines.extend(
-        _render_md_table(
+        render_md_table(
             [
                 "切线(≤mL/min/kg)",
                 "1010完整池命中",
@@ -406,7 +407,7 @@ def _render_t5_sections(
         for nm in q_names
     ]
     lines.extend(
-        _render_md_table(["口径", "N", *_Q_KEYS], q_rows, ["l", "r", *["r"] * len(_Q_KEYS)])
+        render_md_table(["口径", "N", *_Q_KEYS], q_rows, ["l", "r", *["r"] * len(_Q_KEYS)])
     )
     return lines
 
@@ -462,7 +463,7 @@ def render_stage1_audit_markdown(report: dict[str, Any]) -> str:
             if s["near_target_count"] > 0 or len(pile["by_series"]) <= 6
         ]
         lines.extend(
-            _render_md_table(
+            render_md_table(
                 ["SERIES_ID", "总数", "≈4.0条数", "占比"],
                 s_rows,
                 ["l", "r", "r", "r"],
