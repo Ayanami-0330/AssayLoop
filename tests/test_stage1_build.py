@@ -718,10 +718,10 @@ def test_run_stage1_build_cli_end_to_end_fake_chemistry(tmp_path: Path) -> None:
     assert out["md_path"].is_file()
     assert out["verification_path"].is_file()
     md = out["md_path"].read_text(encoding="utf-8")
-    assert "先用大白话看结论" in md and "dev_train_3759.csv" in md
-    assert "Silhouette" in md and "综合分" not in md
-    assert "三（A）" in md and "三（B）" in md and "Castellanos" in md
-    assert "d=0.55–0.75" in md and "d=0.45–0.75" not in md
+    assert "## Executive Summary" in md and "dev_train_3759.csv" in md
+    assert "Silhouette" in md and "plateau" in md and "post-hoc anchored" in md
+    assert "Section 3A" in md and "Section 3B" in md and "Castellanos" in md
+    assert "d=0.55-0.75" in md and "d=0.45-0.75" not in md
 
     # Confirm primary_clustering_family in YAML actively controls candidate_prefix at runtime.
     cfg_comp = tmp_path / "tasks_comp.yaml"

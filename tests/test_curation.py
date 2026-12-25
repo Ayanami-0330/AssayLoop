@@ -617,8 +617,8 @@ def test_run_stage1_audit_cli_end_to_end(tmp_path: Path) -> None:
     assert data["splits"]["t5_test_full"]["layer1_records"]["total_records"] == 2
     assert data["t5_cross_split_overlap"]["train_vs_test_full"]["exact_27_overlap_count"] == 0
     md = out["md_path"].read_text(encoding="utf-8")
-    assert "先用大白话看结论" in md and "E-0021088" in md and "flowchart LR" in md
-    assert r"| 归属 \| 状态 |" in md
+    assert "## Executive Summary" in md and "E-0021088" in md and "flowchart LR" in md
+    assert r"| Split \| Status |" in md
     assert r"| `test_csv\|missing` |" in md
 
 

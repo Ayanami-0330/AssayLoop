@@ -35,7 +35,9 @@ def _detect_gpu() -> str:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Verify AssayLoop Stage 0 setup and data manifest.")
+    parser = argparse.ArgumentParser(
+        description="Verify AssayLoop Stage 0 setup and data manifest."
+    )
     parser.add_argument(
         "--data-root",
         type=Path,
@@ -46,12 +48,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--create-dirs",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Create missing canonical subdirectories under data root (use --no-create-dirs to check only).",
+        help=(
+            "Create missing canonical subdirectories under data root "
+            "(use --no-create-dirs to check only)."
+        ),
     )
     parser.add_argument(
         "--allow-missing-raw",
         action="store_true",
-        help="Exit 0 when raw CSV files are awaiting upload; corrupted files and missing directories still fail.",
+        help=(
+            "Exit 0 when raw CSV files are awaiting upload; "
+            "corrupted files and missing directories still fail."
+        ),
     )
     return parser
 
@@ -88,7 +96,7 @@ def main(argv: list[str] | None = None) -> int:
     tasks = tasks_cfg["tasks"]
     print(
         f"\n[2/3] Pilot task config: {len(tasks)} tasks "
-        f"(budget={protocol['rounds']} rounds x {protocol['batch_size']} = {protocol['total_budget']}): "
+        f"(budget={protocol['rounds']}x{protocol['batch_size']}={protocol['total_budget']}): "
         f"{', '.join(tasks.keys())}"
     )
 

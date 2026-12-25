@@ -22,7 +22,9 @@ ENV_RAW_SOURCE_ROOT = "ASSAYLOOP_RAW_SOURCE_ROOT"
 def build_parser(repo_root: Path) -> argparse.ArgumentParser:
     env_source = os.environ.get(ENV_RAW_SOURCE_ROOT, "").strip()
     parser = argparse.ArgumentParser(
-        description="Copy pilot raw CSVs into a gitignored staging folder matching Google Drive layout."
+        description=(
+            "Copy pilot raw CSVs into a gitignored staging folder matching Google Drive layout."
+        )
     )
     parser.add_argument(
         "--source-root",
@@ -48,7 +50,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.source_root is None:
         print(
-            f"[ERROR] Provide --source-root or set {ENV_RAW_SOURCE_ROOT} to the read-only dataset folder.",
+            f"[ERROR] Provide --source-root or set {ENV_RAW_SOURCE_ROOT} "
+            "to the read-only dataset folder.",
             file=sys.stderr,
         )
         return 1
@@ -57,7 +60,10 @@ def main(argv: list[str] | None = None) -> int:
     manifest = load_yaml(manifest_path)
     entries = manifest.get("pilot_files")
     if not isinstance(entries, list) or not entries:
-        print(f"[ERROR] Manifest {manifest_path} must define a non-empty 'pilot_files' list.", file=sys.stderr)
+        print(
+            f"[ERROR] Manifest {manifest_path} must define a non-empty 'pilot_files' list.",
+            file=sys.stderr,
+        )
         return 1
 
     missing_sources = [
