@@ -15,6 +15,7 @@ from typing import Any, Callable, Sequence
 from assayloop import __version__, load_data_paths, load_pilot_tasks
 from assayloop.data import (
     DEFAULT_T5_REGIME_CUTOFF_ID,
+    PRIMARY_CLUSTERING_PREFIX,
     StandardizedMol,
     StandardizedRecord,
     audit_cross_split_overlap,
@@ -260,9 +261,16 @@ def run_stage1_build(
         t5_ord, t5_keys, t5_csim, t5_methods, evaluate_against_official=False
     )
 
-    t1_blind_selection = select_primary_clustering(t1_struct)
-    t2_blind_selection = select_primary_clustering(t2_struct)
-    t5_selection = select_primary_clustering(t5_struct)
+    t5_family = str(t5_cfg.get("primary_clustering_family") or PRIMARY_CLUSTERING_PREFIX)
+    t1_blind_selection = select_primary_clustering(
+        t1_struct,
+        candidate_prefix=PRIMARY_CLUSTERING_PREFIX,
+    )
+    t2_blind_selection = select_primary_clustering(
+        t2_struct,
+        candidate_prefix=PRIMARY_CLUSTERING_PREFIX,
+    )
+    t5_selection = select_primary_clustering(t5_struct, candidate_prefix=t5_family)
     t5_primary_method = t5_selection["selected_method"]
     t5_primary_map = t5_methods[t5_primary_method]
 

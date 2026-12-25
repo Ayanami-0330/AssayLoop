@@ -125,6 +125,7 @@ tasks:
     primary_grouping_source: upgma_silhouette
     primary_clustering_family: "agg_avg_"
     special_notes:
+      - "Coarse chemotype cutoff range d=0.55-0.75 (achiral ECFP4 mean pairwise Tanimoto 0.25-0.45)."
       - "OpenADMET-ExpansionRx (Castellanos et al., ChemRxiv 2026, Table 1/2 & Appendix 1) confirms HLM CLint unit mL/min/kg and 280 (5.8%) censored measurements."
       - "Full 1,010 test pool restores 213 '< 4.5' and 15 '> 252.5' records from expansion_data_raw.csv."
       - "Hit threshold <= 4.5 mL/min/kg eliminates the E-0021088 assay reporting cliff (254/1,010 hits)."

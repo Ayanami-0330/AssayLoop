@@ -4,7 +4,24 @@ from __future__ import annotations
 
 from typing import Any, Sequence
 
+from assayloop.data.clustering import AGGLOM_CUTOFFS
 from assayloop.data.reporting import render_md_table
+
+
+def _cutoff_range_label() -> str:
+    return f"d={min(AGGLOM_CUTOFFS):.2f}–{max(AGGLOM_CUTOFFS):.2f}"
+
+
+def _format_structural_cells(st: dict[str, Any]) -> list[Any]:
+    return [
+        st["n_clusters"],
+        _pct(st["largest_cluster_fraction"]),
+        _pct(st["singleton_fraction"]),
+        st["size_ge_15_cluster_count"],
+        _pct(st["size_ge_15_coverage"]),
+        _pct(st["inter_leakage_rates"]["0.60"]),
+        _pct(st["nn_inversion_rate"]),
+    ]
 
 
 def _fmt(val: float | None, digits: int = 3) -> str:
@@ -28,6 +45,8 @@ def _overview(report: dict[str, Any]) -> list[str]:
     t2_blind = report["t2_clustering"]["blind_selection"]
     t2_b_m = t2_blind["selected_method"]
     t2_b_cal = report["t2_clustering"]["calibration"][t2_b_m]
+    cutoff_label = _cutoff_range_label()
+    baseline_count = len(report["t5_clustering"]["structural"]) - int(sel["candidate_count"])
     return [
         "# AssayLoop 阶段 1 后半步隔离落盘与后台化学分簇报告",
         "",
@@ -38,10 +57,11 @@ def _overview(report: dict[str, Any]) -> list[str]:
             "我们按已拍板的口径完成了阶段 1 封板落盘：正式锁定三道试点题的规模与命中线，"
             "将考场可见的匿名候选池 `processed/` 与后台阅卷真值 `private_gt/` 物理隔开，"
             "并在 Google Colab 纯 CPU 上确立 **UPGMA 平均连接层次聚类（`agg_avg_`）**"
-            "作为无官方家族数据集的唯一标准主分簇算法派系（切线覆盖 `d=0.45–0.75`），"
+            f"作为无官方家族数据集的唯一标准主分簇算法派系（切线覆盖 `{cutoff_label}`），"
             "仅在该家族内执行 4 条阶段 3 可检验性硬门槛 + 最大平均轮廓系数"
             "（Silhouette，Rousseeuw 1987；Guo & Ballester 2025）选型，"
-            "其余 14 套方法（Murcko / Butina / Complete Linkage）全部保留作为基线对照与敏感性列。"
+            f"其余 {baseline_count} 套方法（Murcko / Butina / Complete Linkage）"
+            "全部保留作为基线对照与敏感性列。"
         ),
         "",
         "### ② 真实数据查出了什么",
@@ -67,7 +87,7 @@ def _overview(report: dict[str, Any]) -> list[str]:
         ),
         (
             f"- **T1 / T2 盲选规则独立验证**：在 `{t1_blind['candidate_prefix']}` 家族"
-            f"（`d=0.45–0.75`）内，T1 盲选 **`{t1_b_m}`**"
+            f"（`{cutoff_label}`）内，T1 盲选 **`{t1_b_m}`**"
             f"（Silhouette **{_fmt(t1_blind['selected_silhouette'])}**，"
             f"对官方 `SERIES_ID` 的 ARI **{_fmt(t1_b_cal['ari'])}** / "
             f"V-measure **{_fmt(t1_b_cal['v_measure'])}**）；T2 盲选 **`{t2_b_m}`**"
@@ -190,8 +210,8 @@ def _render_calibration_section(
             "（本题后台主分组继续直接使用官方 `SERIES_ID`）。"
         ),
         (
-            f"- 外部规则独立验证（仅在 `{blind['candidate_prefix']}` 家族 `d=0.45–0.75` 内"
-            f"按轮廓系数盲选；下表同时展示全部 {len(calibration)} 套方案对照）："
+            f"- 外部规则独立验证（仅在 `{blind['candidate_prefix']}` 家族 `{_cutoff_range_label()}`"
+            f" 内按轮廓系数盲选；下表同时展示全部 {len(calibration)} 套方案对照）："
             f"选中 **`{blind_method}`**（模式：`{blind['selection_mode']}`，"
             f"护栏 `{blind_top['guardrails_passed']}/4`，"
             f"Silhouette **{_fmt(blind['selected_silhouette'])}**，"
@@ -225,46 +245,34 @@ def _render_t5_section(report: dict[str, Any]) -> list[str]:
     sel = report["t5_selection"]
     structs = report["t5_clustering"]["structural"]
     prefix = sel["candidate_prefix"]
-    family_rows = []
-    for item in sel["ranking"]:
-        m = item["method"]
-        st = structs[m]
-        family_rows.append(
-            [
-                f"**{m}**" if m == sel["selected_method"] else m,
-                st["n_clusters"],
-                _pct(st["largest_cluster_fraction"]),
-                _pct(st["singleton_fraction"]),
-                st["size_ge_15_cluster_count"],
-                _pct(st["size_ge_15_coverage"]),
-                _pct(st["inter_leakage_rates"]["0.60"]),
-                _pct(st["nn_inversion_rate"]),
-                f"{item['guardrails_passed']}/4",
-                _fmt(item["silhouette_score"]),
-            ]
+    cutoff_label = _cutoff_range_label()
+    family_rows = [
+        [
+            (
+                f"**{item['method']}**"
+                if item["method"] == sel["selected_method"]
+                else item["method"]
+            ),
+            *_format_structural_cells(structs[item["method"]]),
+            f"{item['guardrails_passed']}/4",
+            _fmt(item["silhouette_score"]),
+        ]
+        for item in sel["ranking"]
+    ]
+    all_rows = [
+        [
+            f"**{m}**" if m == sel["selected_method"] else m,
+            "主选家族" if m.startswith(prefix) else "基线对照",
+            *_format_structural_cells(st),
+            _fmt(st["silhouette_score"]),
+        ]
+        for m, st in sorted(
+            structs.items(),
+            key=lambda pair: (-float(pair[1]["silhouette_score"]), pair[0]),
         )
-    all_rows = []
-    for m, st in sorted(
-        structs.items(),
-        key=lambda pair: (-float(pair[1]["silhouette_score"]), pair[0]),
-    ):
-        role = "主选家族" if m.startswith(prefix) else "基线对照"
-        all_rows.append(
-            [
-                f"**{m}**" if m == sel["selected_method"] else m,
-                role,
-                st["n_clusters"],
-                _pct(st["largest_cluster_fraction"]),
-                _pct(st["singleton_fraction"]),
-                st["size_ge_15_cluster_count"],
-                _pct(st["size_ge_15_coverage"]),
-                _pct(st["inter_leakage_rates"]["0.60"]),
-                _pct(st["nn_inversion_rate"]),
-                _fmt(st["silhouette_score"]),
-            ]
-        )
+    ]
     lines = [
-        f"## 三（A）、T5 UPGMA（`{prefix}`）家族内无权重轮廓系数切线选型（d=0.45–0.75）",
+        f"## 三（A）、T5 UPGMA（`{prefix}`）家族内无权重轮廓系数切线选型（{cutoff_label}）",
         "",
         (
             f"- 选定主分组：**`{sel['selected_method']}`**（模式：`{sel['selection_mode']}`，"

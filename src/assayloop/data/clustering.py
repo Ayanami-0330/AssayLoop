@@ -8,7 +8,10 @@ from collections import Counter
 from typing import Any, Sequence
 
 BUTINA_CUTOFFS = (0.30, 0.40, 0.50, 0.60, 0.65)
-AGGLOM_CUTOFFS = (0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75)
+# In achiral ECFP4 (Morgan2, 2048-bit) space, distance 0.55-0.75 (mean intra-cluster
+# pairwise Tanimoto 0.25-0.45) captures macro chemotype/series granularity aligned with
+# pharmaceutical SERIES_ID (T1/T2) and Step 1 coarse chemotype clustering.
+AGGLOM_CUTOFFS = (0.55, 0.60, 0.65, 0.70, 0.75)
 PRIMARY_CLUSTERING_PREFIX = "agg_avg_"
 LEAKAGE_THRESHOLDS = (0.50, 0.60, 0.70)
 GUARDRAIL_MAX_SINGLETON_FRACTION = 0.25
@@ -235,7 +238,7 @@ def select_primary_clustering(
     *,
     candidate_prefix: str = PRIMARY_CLUSTERING_PREFIX,
 ) -> dict[str, Any]:
-    """Select cutoff within one standard clustering family by max mean Silhouette."""
+    """Select macro series cutoff in one clustering family by max mean Silhouette."""
     candidates = {
         method: summary
         for method, summary in sorted(structural_summaries.items())

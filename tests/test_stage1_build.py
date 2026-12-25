@@ -12,6 +12,7 @@ import pytest
 
 from assayloop import get_repo_root
 from assayloop.data import (
+    AGGLOM_CUTOFFS,
     StandardizedMol,
     StandardizedRecord,
     StereoProfile,
@@ -401,6 +402,7 @@ def test_compute_mean_silhouette_exact_and_edge_cases() -> None:
 
 
 def test_clustering_metrics_and_label_free_selection_invariance() -> None:
+    assert AGGLOM_CUTOFFS == (0.55, 0.60, 0.65, 0.70, 0.75)
     y_true = ["A", "A", "A", "B", "B", "B"]
     assert compute_ari(y_true, ["X", "X", "X", "Y", "Y", "Y"]) == pytest.approx(1.0)
     ext = compute_nmi_and_v_measure(y_true, ["X", "X", "X", "Y", "Y", "Y"])
@@ -630,6 +632,7 @@ def test_run_stage1_build_cli_end_to_end_fake_chemistry(tmp_path: Path) -> None:
                             "target": "HLM CLint",
                         },
                         "optimization": {"hit_threshold": 4.5, "threshold_operator": "<="},
+                        "primary_clustering_family": "agg_avg_",
                         "expected_non_null_rows": {"train": 2, "test": 10},
                         "expected_censored_test_rows": 2,
                         "expected_early_censored_train_rows": 48,
@@ -718,6 +721,24 @@ def test_run_stage1_build_cli_end_to_end_fake_chemistry(tmp_path: Path) -> None:
     assert "先用大白话看结论" in md and "dev_train_3759.csv" in md
     assert "Silhouette" in md and "综合分" not in md
     assert "三（A）" in md and "三（B）" in md and "Castellanos" in md
+    assert "d=0.55–0.75" in md and "d=0.45–0.75" not in md
+
+    # Confirm primary_clustering_family in YAML actively controls candidate_prefix at runtime.
+    cfg_comp = tmp_path / "tasks_comp.yaml"
+    cfg_payload = json.loads(cfg.read_text(encoding="utf-8"))
+    cfg_payload["tasks"]["t5_openadmet_hlm"]["primary_clustering_family"] = "agg_comp_"
+    cfg_comp.write_text(json.dumps(cfg_payload), encoding="utf-8")
+    out_comp = mod.run_stage1_build(
+        data_root=tmp_path / "AssayLoop_Data",
+        verify_manifest=False,
+        tasks_config_path=cfg_comp,
+        standardizer_fn=fake_std,
+        sim_matrix_fn=fake_sim,
+        clustering_grid_fn=fake_grid,
+        cross_nn_fn=fake_cross_nn,
+    )
+    assert out_comp["report"]["t5_selection"]["candidate_prefix"] == "agg_comp_"
+    assert out_comp["report"]["t5_selection"]["selected_method"] == "agg_comp_d55"
 
 
 def test_rdkit_scipy_safeguards_squareform_murcko_and_order_invariance() -> None:

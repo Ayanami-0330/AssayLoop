@@ -20,6 +20,7 @@ from assayloop.data.chemistry import (
     standardize_smiles_chembl,
 )
 from assayloop.data.clustering import (
+    AGGLOM_CUTOFFS,
     PRIMARY_CLUSTERING_PREFIX,
     cluster_agglomerative_tanimoto,
     cluster_butina,
@@ -71,6 +72,7 @@ from assayloop.data.pool_builder import (
 from assayloop.data.reporting import render_md_table, render_stage1_audit_markdown
 
 __all__ = [
+    "AGGLOM_CUTOFFS",
     "AssayMeasurement",
     "DEFAULT_FLOOR_TOL",
     "DEFAULT_REGIME_THRESHOLDS",
