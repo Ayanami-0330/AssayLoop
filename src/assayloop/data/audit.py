@@ -1,0 +1,294 @@
+"""Two-layer orthogonal InChIKey audit and cross-split overlap analysis (pure Python)."""
+
+from __future__ import annotations
+
+import itertools
+import math
+import statistics
+from collections import Counter
+from dataclasses import dataclass
+from typing import Any, Callable, Literal, Sequence
+
+from assayloop.data.chemistry import (
+    ACHIRAL_BLOCK2, AssayMeasurement, InChILayers, StandardizedMol, StereoProfile,
+    ThresholdOperator, parse_assay_measurement, parse_standard_inchi_layers,
+    standardize_smiles_chembl, to_plain_dict,
+)
+
+StereoisomerPairType = Literal["enantiomer_pair", "diastereomer_or_geometric_pair"]
+_STEREO_STATUSES = ("achiral_none", "fully_specified", "partially_specified", "unspecified")
+
+
+@dataclass(frozen=True)
+class StandardizedRecord:
+    """Standardized molecule paired with its assay readout and row provenance."""
+
+    row_index: int
+    record_id: str
+    raw_smiles: str
+    measurement: AssayMeasurement
+    mol: StandardizedMol
+    series_id: str | None = None
+    date: str | None = None
+
+    @property
+    def record_outcome(self) -> str: return self.mol.record_outcome
+    @property
+    def target_value(self) -> float: return self.measurement.numeric_value
+    @property
+    def inchikey_27(self) -> str | None: return self.mol.inchikey_27
+    @property
+    def inchikey_14(self) -> str | None: return self.mol.inchikey_14
+
+    def to_dict(self) -> dict[str, Any]:
+        mol_d = {**to_plain_dict(self.mol), "stereo_profile": to_plain_dict(self.mol.stereo_profile) if self.mol.stereo_profile else None}
+        return {"row_index": self.row_index, "record_id": self.record_id, "raw_smiles": self.raw_smiles,
+                "series_id": self.series_id, "date": self.date, "measurement": to_plain_dict(self.measurement), "mol": mol_d}
+
+
+@dataclass(frozen=True)
+class Entity27Summary:
+    """Unique 27-character organic entity aggregated from Layer 1 valid records."""
+
+    inchikey_27: str
+    inchikey_14: str
+    inchikey_block2: str
+    inchikey_block3: str
+    standardized_smiles: str
+    standard_inchi: str
+    stereo_profile: StereoProfile
+    num_parent_fragments: int
+    is_mixture: bool
+    is_organic: bool
+    has_permanent_charge: bool
+    num_radical_electrons: int
+    row_count: int
+    row_indices: tuple[int, ...]
+    record_ids: tuple[str, ...]
+    measurements: tuple[AssayMeasurement, ...]
+    series_ids: tuple[str | None, ...]
+    dates: tuple[str | None, ...]
+
+    @property
+    def has_censored(self) -> bool: return any(m.is_censored for m in self.measurements)
+    @property
+    def raw_readouts(self) -> tuple[str, ...]: return tuple(m.raw_text for m in self.measurements)
+    @property
+    def target_mean(self) -> float | None:
+        return None if self.has_censored else float(statistics.fmean(m.numeric_value for m in self.measurements))
+    @property
+    def target_median(self) -> float | None:
+        return None if self.has_censored else float(statistics.median(m.numeric_value for m in self.measurements))
+
+    def to_dict(self) -> dict[str, Any]:
+        data = {k: v for k, v in to_plain_dict(self).items() if k != "measurements"}
+        data.update(stereo_profile=to_plain_dict(self.stereo_profile), row_indices=list(self.row_indices),
+                    record_ids=list(self.record_ids), raw_readouts=list(self.raw_readouts), has_censored=self.has_censored,
+                    target_mean=self.target_mean, target_median=self.target_median, series_ids=list(self.series_ids), dates=list(self.dates))
+        return data
+
+
+def curate_records(
+    rows: Sequence[dict[str, Any]], *, standardizer_fn: Callable[[str | None], StandardizedMol] = standardize_smiles_chembl,
+) -> list[StandardizedRecord]:
+    """Standardize an ordered sequence of assay rows into StandardizedRecord objects."""
+    return [StandardizedRecord(
+        int(r["row_index"]), str(r["record_id"]), "" if r["raw_smiles"] is None else str(r["raw_smiles"]),
+        r["measurement"] if isinstance(r.get("measurement"), AssayMeasurement) else parse_assay_measurement(str(r["raw_target"])),
+        standardizer_fn(r["raw_smiles"]), r.get("series_id"), r.get("date"),
+    ) for r in rows]
+
+
+def _compute_pair_diff(val_a: float | None, val_b: float | None) -> dict[str, float | None]:
+    if val_a is None or val_b is None:
+        return {"abs_target_diff": None, "fold_change": None, "abs_log10_diff": None}
+    fold = max(val_a, val_b) / min(val_a, val_b) if val_a > 0.0 and val_b > 0.0 else None
+    return {"abs_target_diff": abs(val_a - val_b), "fold_change": fold, "abs_log10_diff": abs(math.log10(val_a) - math.log10(val_b)) if fold is not None else None}
+
+
+def _group_by_14(entities: Sequence[Entity27Summary]) -> dict[str, list[Entity27Summary]]:
+    grouped: dict[str, list[Entity27Summary]] = {}
+    for ent in entities:
+        grouped.setdefault(ent.inchikey_14, []).append(ent)
+    return grouped
+
+
+def classify_stereoisomer_pair(layers_a: InChILayers, layers_b: InChILayers) -> StereoisomerPairType:
+    """Classify two explicit single-component stereoisomers from Standard InChI layers."""
+    enantiomer = (bool(layers_a.tetrahedral) and layers_a.tetrahedral == layers_b.tetrahedral
+                  and layers_a.double_bond == layers_b.double_bond and layers_a.stereo_type == "1"
+                  and layers_b.stereo_type == "1" and {layers_a.stereo_inversion, layers_b.stereo_inversion} == {"0", "1"})
+    return "enantiomer_pair" if enantiomer else "diastereomer_or_geometric_pair"
+
+
+def _make_group_summary(
+    sk: str, group_class: str, reason: str, entities: Sequence[Entity27Summary], pair_details: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    return {"inchikey_14": sk, "group_class": group_class, "reason": reason,
+            "entity_count": len(entities), "entities": [e.to_dict() for e in entities], "pair_details": pair_details or []}
+
+
+def _ambiguous_stereo_reason(entities: Sequence[Entity27Summary], layers: Sequence[InChILayers]) -> str:
+    statuses = [e.stereo_profile.spec_status for e in entities]
+    if "unspecified" in statuses and any(s in {"fully_specified", "partially_specified"} for s in statuses):
+        return "chiral_vs_unspecified_stereo"
+    if "partially_specified" in statuses:
+        return "partial_vs_specified_stereo"
+    if any(e.inchikey_block2 == ACHIRAL_BLOCK2 or not (lay.tetrahedral or lay.double_bond) for e, lay in zip(entities, layers)):
+        return "tautomer_or_achiral_block2_collision"
+    return "other_block2_collision"
+
+
+def classify_14_group_entities(entities: Sequence[Entity27Summary]) -> dict[str, Any]:
+    """Classify distinct 27-char organic entities sharing a 14-char connectivity block."""
+    if not entities:
+        raise ValueError("entities must contain at least one Entity27Summary.")
+    sk = entities[0].inchikey_14
+    if any(ent.inchikey_14 != sk for ent in entities):
+        raise ValueError("All entities must share inchikey_14.")
+    if len(entities) == 1:
+        return _make_group_summary(sk, "singleton_14", "unique_skeleton", entities)
+    if len({e.inchikey_block3 for e in entities}) > 1:
+        return _make_group_summary(sk, "ambiguous_collision_14", "protonation_mismatch", entities)
+    if any(e.num_parent_fragments > 1 for e in entities):
+        return _make_group_summary(sk, "ambiguous_collision_14", "multicomponent_14_collision", entities)
+    parsed = [parse_standard_inchi_layers(e.standard_inchi) for e in entities]
+    if len({lay.isotope for lay in parsed}) > 1:
+        return _make_group_summary(sk, "ambiguous_collision_14", "isotope_difference_14", entities)
+    all_explicit = all(e.num_parent_fragments == 1 and e.stereo_profile.all_potential_specified
+                       and e.inchikey_block2 != ACHIRAL_BLOCK2 and bool(lay.tetrahedral or lay.double_bond)
+                       for e, lay in zip(entities, parsed))
+    if all_explicit and len({e.inchikey_block2 for e in entities}) == len(entities):
+        pairs = [{"inchikey_27_a": ea.inchikey_27, "inchikey_27_b": eb.inchikey_27,
+                  "record_ids_a": list(ea.record_ids), "record_ids_b": list(eb.record_ids),
+                  "row_count_a": ea.row_count, "row_count_b": eb.row_count, "target_mean_a": ea.target_mean,
+                  "target_mean_b": eb.target_mean, "pair_type": classify_stereoisomer_pair(la, lb),
+                  **_compute_pair_diff(ea.target_mean, eb.target_mean)}
+                 for (ea, la), (eb, lb) in itertools.combinations(zip(entities, parsed), 2)]
+        return _make_group_summary(sk, "distinct_stereoisomer_14", "explicit_stereoisomers", entities, pairs)
+    return _make_group_summary(sk, "ambiguous_collision_14", _ambiguous_stereo_reason(entities, parsed), entities)
+
+
+def _aggregate_entities_27(valid_records: Sequence[StandardizedRecord]) -> list[Entity27Summary]:
+    grouped: dict[str, list[StandardizedRecord]] = {}
+    for rec in valid_records:
+        if rec.mol.inchikey_27 is None:
+            raise ValueError(f"Valid organic record '{rec.record_id}' lacks inchikey_27.")
+        grouped.setdefault(rec.mol.inchikey_27, []).append(rec)
+    entities: list[Entity27Summary] = []
+    for ik27 in sorted(grouped):
+        grp, m = sorted(grouped[ik27], key=lambda item: item.row_index), grouped[ik27][0].mol
+        if not all((m.inchikey_14, m.inchikey_block2, m.inchikey_block3, m.standardized_smiles, m.standard_inchi, m.stereo_profile)):
+            raise ValueError(f"Entity '{ik27}' lacks required InChIKey or structure metadata.")
+        entities.append(Entity27Summary(
+            ik27, m.inchikey_14, m.inchikey_block2, m.inchikey_block3, m.standardized_smiles, m.standard_inchi,  # type: ignore[arg-type]
+            m.stereo_profile, m.num_parent_fragments, any(r.mol.is_mixture for r in grp), all(r.mol.is_organic for r in grp),  # type: ignore[arg-type]
+            any(r.mol.has_permanent_charge for r in grp), max(r.mol.num_radical_electrons for r in grp), len(grp),
+            tuple(r.row_index for r in grp), tuple(r.record_id for r in grp), tuple(r.measurement for r in grp),
+            tuple(r.series_id for r in grp), tuple(r.date for r in grp)))
+    return entities
+
+
+def _build_dup_27_groups(
+    entities: Sequence[Entity27Summary], hit_threshold: float | None, threshold_operator: ThresholdOperator | None,
+) -> list[dict[str, Any]]:
+    groups: list[dict[str, Any]] = []
+    for ent in (e for e in entities if e.row_count >= 2):
+        vals = [m.numeric_value for m in ent.measurements if not m.is_censored]
+        t_min, t_max = (min(vals), max(vals)) if (not ent.has_censored and vals) else (None, None)
+        t_std = float(statistics.stdev(vals)) if (not ent.has_censored and len(vals) >= 2) else None
+        disc = (len({m.evaluate_hit(hit_threshold, threshold_operator) for m in ent.measurements}) > 1
+                if hit_threshold is not None and threshold_operator is not None else None)
+        groups.append({
+            "inchikey_27": ent.inchikey_27, "inchikey_14": ent.inchikey_14, "row_count": ent.row_count,
+            "record_ids": list(ent.record_ids), "raw_readouts": list(ent.raw_readouts), "has_censored": ent.has_censored,
+            "target_min": t_min, "target_max": t_max, "target_range": (t_max - t_min) if (t_min is not None and t_max is not None) else None,
+            "target_std": t_std, "threshold_discordant": disc, "series_consistent": len({s for s in ent.series_ids if s is not None}) <= 1,
+            "dates_distinct": sorted({d for d in ent.dates if d is not None})})
+    return groups
+
+
+def _structural_quality(valid: Sequence[StandardizedRecord], entities: Sequence[Entity27Summary]) -> dict[str, Any]:
+    m_total, enum_count = len(entities), sum(1 for e in entities if e.stereo_profile.needs_3d_stereo_enumeration)
+    return {
+        "valid_record_salt_or_solvent_stripped_count": sum(1 for r in valid if r.mol.had_salt_or_solvent_stripped),
+        "valid_record_isotope_stripped_count": sum(1 for r in valid if r.mol.had_isotope_stripped),
+        "valid_record_charge_changed_count": sum(1 for r in valid if r.mol.had_charge_change),
+        "entity_mixture_count": sum(1 for e in entities if e.is_mixture),
+        "entity_inorganic_count": sum(1 for e in entities if not e.is_organic),
+        "entity_radical_count": sum(1 for e in entities if e.num_radical_electrons > 0),
+        "entity_permanent_charge_count": sum(1 for e in entities if e.has_permanent_charge),
+        "entity_stereo_status_counts": {s: sum(1 for e in entities if e.stereo_profile.spec_status == s) for s in _STEREO_STATUSES},
+        "entities_needing_3d_stereo_enumeration": enum_count,
+        "entities_needing_3d_stereo_enumeration_fraction": enum_count / m_total if m_total else 0.0}
+
+
+def audit_split_records(
+    records: Sequence[StandardizedRecord], *, split_name: str,
+    hit_threshold: float | None = None, threshold_operator: ThresholdOperator | None = None,
+) -> tuple[dict[str, Any], list[Entity27Summary]]:
+    """Run two orthogonal conserved ledgers on a single curated dataset split."""
+    invalid = [r for r in records if r.mol.record_outcome == "invalid_smiles"]
+    excluded = [r for r in records if r.mol.record_outcome == "chembl_excluded"]
+    valid = [r for r in records if r.mol.record_outcome == "valid_organic"]
+    entities = _aggregate_entities_27(valid)
+    s27, d27 = sum(e.row_count for e in entities if e.row_count == 1), sum(e.row_count for e in entities if e.row_count >= 2)
+    dup_groups, by_14 = _build_dup_27_groups(entities, hit_threshold, threshold_operator), _group_by_14(entities)
+    classified = [classify_14_group_entities(by_14[ik14]) for ik14 in sorted(by_14)]
+    distinct_g = [g for g in classified if g["group_class"] == "distinct_stereoisomer_14"]
+    amb_g = [g for g in classified if g["group_class"] == "ambiguous_collision_14"]
+    s14 = sum(g["entity_count"] for g in classified if g["group_class"] == "singleton_14")
+    d14, a14 = sum(g["entity_count"] for g in distinct_g), sum(g["entity_count"] for g in amb_g)
+    p_cnt, m_total = Counter(p["pair_type"] for g in distinct_g for p in g["pair_details"]), len(entities)
+    return {
+        "split_name": split_name,
+        "layer1_records": {
+            "total_records": len(records), "invalid_smiles": len(invalid), "chembl_excluded": len(excluded),
+            "censored_records": sum(1 for r in records if r.measurement.is_censored), "singleton_27": s27,
+            "exact_duplicate_27": d27, "conserved": len(invalid) + len(excluded) + s27 + d27 == len(records),
+            "unique_27_entities": m_total, "exact_duplicate_27_group_count": len(dup_groups),
+            "threshold_discordant_27_group_count": sum(1 for g in dup_groups if g["threshold_discordant"])},
+        "layer2_entities": {
+            "total_entities_27": m_total, "unique_14_skeletons": len(by_14), "singleton_14_entities": s14,
+            "distinct_stereoisomer_14_entities": d14, "ambiguous_collision_14_entities": a14,
+            "clean_unique_entities": s14 + d14, "conserved": s14 + d14 + a14 == m_total,
+            "distinct_stereoisomer_14_group_count": len(distinct_g),
+            "distinct_stereoisomer_pair_counts": {"enantiomer_pair": p_cnt["enantiomer_pair"], "diastereomer_or_geometric_pair": p_cnt["diastereomer_or_geometric_pair"]},
+            "ambiguous_collision_14_group_count": len(amb_g), "ambiguous_reason_counts": dict(Counter(g["reason"] for g in amb_g))},
+        "structural_quality": _structural_quality(valid, entities),
+        "invalid_records": [r.to_dict() for r in invalid], "excluded_records": [r.to_dict() for r in excluded],
+        "exact_duplicate_27_groups": dup_groups, "distinct_stereoisomer_14_groups": distinct_g, "ambiguous_collision_14_groups": amb_g,
+    }, entities
+
+
+def _pair_meta(tr_e: Entity27Summary, te_e: Entity27Summary) -> dict[str, Any]:
+    return {"train_record_ids": list(tr_e.record_ids), "test_record_ids": list(te_e.record_ids),
+            "train_readouts": list(tr_e.raw_readouts), "test_readouts": list(te_e.raw_readouts),
+            **_compute_pair_diff(tr_e.target_mean, te_e.target_mean)}
+
+
+def audit_cross_split_overlap(
+    train_entities: Sequence[Entity27Summary], test_entities: Sequence[Entity27Summary],
+) -> dict[str, Any]:
+    """Compare train and test 27-char entities using the shared classify_14_group_entities logic."""
+    train_by_27, test_by_27 = {e.inchikey_27: e for e in train_entities}, {e.inchikey_27: e for e in test_entities}
+    exact_27 = [{"inchikey_27": ik, "inchikey_14": train_by_27[ik].inchikey_14, **_pair_meta(train_by_27[ik], test_by_27[ik])}
+                for ik in sorted(set(train_by_27) & set(test_by_27))]
+    train_by_14, test_by_14 = _group_by_14(train_entities), _group_by_14(test_entities)
+    shared_14 = sorted(set(train_by_14) & set(test_by_14))
+    amb_pairs: list[dict[str, Any]] = []
+    stereo_pairs: list[dict[str, Any]] = []
+    for ik14 in shared_14:
+        for tr_e, te_e in itertools.product(train_by_14[ik14], test_by_14[ik14]):
+            if tr_e.inchikey_27 == te_e.inchikey_27:
+                continue
+            cls = classify_14_group_entities([tr_e, te_e])
+            entry = {"inchikey_14": ik14, "group_class": cls["group_class"], "reason": cls["reason"],
+                     "train_inchikey_27": tr_e.inchikey_27, "test_inchikey_27": te_e.inchikey_27, **_pair_meta(tr_e, te_e)}
+            (stereo_pairs if cls["group_class"] == "distinct_stereoisomer_14" else amb_pairs).append(
+                {**entry, "pair_type": cls["pair_details"][0]["pair_type"]} if cls["group_class"] == "distinct_stereoisomer_14" else entry)
+    return {
+        "train_entities_27": len(train_entities), "test_entities_27": len(test_entities), "shared_14_skeleton_count": len(shared_14),
+        "exact_27_overlap_count": len(exact_27), "ambiguous_14_overlap_pair_count": len(amb_pairs),
+        "distinct_stereoisomer_14_overlap_pair_count": len(stereo_pairs),
+        "exact_27_overlaps": exact_27, "ambiguous_14_overlaps": amb_pairs, "distinct_stereoisomer_14_overlaps": stereo_pairs}
