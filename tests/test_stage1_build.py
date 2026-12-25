@@ -493,6 +493,14 @@ def test_clustering_metrics_and_label_free_selection_invariance() -> None:
     assert fb["selection_mode"] == "guardrail_fallback"
     assert fb["selected_method"] == "agg_avg_partial_hi"
 
+    # Config-driven guardrails actively override defaults at runtime.
+    custom = select_primary_clustering(
+        summaries,
+        guardrails={"min_size_ge_15_cluster_count": 99},
+    )
+    assert custom["admissible_count"] == 0
+    assert custom["guardrail_thresholds"]["min_size_ge_15_cluster_count"] == 99
+
     # Flipping hit labels leaves selection untouched while updating post-hoc hit summary.
     labels = ["G1"] * 15 + ["G2"] * 15
     hits_a = [True] * 6 + [False] * 9 + [False] * 15

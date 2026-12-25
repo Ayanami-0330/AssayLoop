@@ -415,6 +415,136 @@ def _scan_public_text_for_leaks(
             raise ValueError(f"Official series label '{series}' leaked in {source_label}.")
 
 
+def _verify_single_repeat(
+    *,
+    paths: Any,
+    task_key: str,
+    rid: int,
+    prefix: str,
+    expected_size: int,
+    gt_by_ik27: dict[str, dict[str, str]],
+    raw_ids: set[str],
+    official_series: set[str],
+    max_abs_spearman: float,
+    max_series_adj_diff: float,
+) -> tuple[tuple[str, ...], dict[str, Any]]:
+    pub_path = paths.processed / task_key / f"pool_repeat{rid}.csv"
+    map_path = paths.private_gt / task_key / f"repeat{rid}_mapping.csv"
+    pub_header, pub_n = _csv_header_and_count(pub_path)
+    if pub_header != PUBLIC_POOL_COLUMNS:
+        raise ValueError(f"{pub_path} columns must be {PUBLIC_POOL_COLUMNS}.")
+    if pub_n != expected_size:
+        raise ValueError(f"{pub_path} expected {expected_size} rows, got {pub_n}.")
+    _scan_public_text_for_leaks(
+        pub_path.read_text(encoding="utf-8"), raw_ids, official_series, str(pub_path)
+    )
+    pub_rows = _read_csv_dicts(pub_path)
+    map_rows = _read_csv_dicts(map_path)
+    if len(map_rows) != expected_size:
+        raise ValueError(f"{map_path} row count mismatch.")
+    expected_cids = [f"{prefix}_R{rid}_{pos:04d}" for pos in range(1, expected_size + 1)]
+    if [r["cand_id"] for r in pub_rows] != expected_cids:
+        raise ValueError(f"{pub_path} cand_id sequence mismatch.")
+    if [r["cand_id"] for r in map_rows] != expected_cids:
+        raise ValueError(f"{map_path} cand_id sequence mismatch.")
+    if any(cid in raw_ids for cid in expected_cids):
+        raise ValueError(f"{pub_path} cand_id collided with raw_id.")
+    perm = tuple(r["inchikey_27"] for r in map_rows)
+    if set(perm) != set(gt_by_ik27):
+        raise ValueError(f"{map_path} failed 1-to-1 bijection with ground_truth.")
+    for pub_r, map_r in zip(pub_rows, map_rows):
+        gt_r = gt_by_ik27[map_r["inchikey_27"]]
+        if pub_r["smiles"] != gt_r["standardized_smiles"]:
+            raise ValueError(f"SMILES mismatch in {pub_path} for {pub_r['cand_id']}.")
+    raw_idxs = [float(r["raw_row_index"]) for r in map_rows]
+    shuf_pos = [float(r["shuffled_pos"]) for r in map_rows]
+    rho = spearman_rank_corr(shuf_pos, raw_idxs)
+    if expected_size >= 50 and abs(rho) >= max_abs_spearman:
+        raise ValueError(f"{task_key} repeat {rid} Spearman |rho|={abs(rho):.3f} too high.")
+    if expected_size < 50 and raw_idxs == sorted(raw_idxs):
+        raise ValueError(f"{task_key} repeat {rid} matches sorted raw row order.")
+    stat: dict[str, Any] = {"spearman_rho": rho, "abs_spearman_rho": abs(rho)}
+    if official_series:
+        seq = [gt_by_ik27[r["inchikey_27"]]["official_series"] for r in map_rows]
+        adj = series_adjacency_stats(seq)
+        if expected_size >= 50 and adj["abs_diff"] >= max_series_adj_diff:
+            raise ValueError(
+                f"{task_key} repeat {rid} adjacent series clustering detected: {adj}"
+            )
+        stat["series_adjacency"] = adj
+    return perm, stat
+
+
+def _verify_task_isolation(
+    *,
+    paths: Any,
+    task_key: str,
+    cfg: dict[str, Any],
+    repeat_ids: Sequence[int],
+    proc_mf_text: str,
+    max_abs_spearman: float,
+    max_series_adj_diff: float,
+) -> dict[str, Any]:
+    gt_rows = _read_csv_dicts(paths.private_gt / task_key / "ground_truth.csv")
+    gt_by_ik27 = {r["inchikey_27"]: r for r in gt_rows}
+    expected_size = int(cfg["expected_pool_size"])
+    if len(gt_rows) != expected_size or len(gt_by_ik27) != expected_size:
+        raise ValueError(f"{task_key} ground_truth count/uniqueness mismatch.")
+    raw_ids = {r["raw_id"] for r in gt_rows if r["raw_id"]}
+    official_series = {r["official_series"] for r in gt_rows if r["official_series"]}
+    _scan_public_text_for_leaks(
+        proc_mf_text, raw_ids, official_series, "stage1_processed_manifest.json"
+    )
+    prefix = str(cfg["cand_id_prefix"])
+    seen_perms: set[tuple[str, ...]] = set()
+    repeat_stats: dict[str, Any] = {}
+    for rid in repeat_ids:
+        perm, stat = _verify_single_repeat(
+            paths=paths,
+            task_key=task_key,
+            rid=rid,
+            prefix=prefix,
+            expected_size=expected_size,
+            gt_by_ik27=gt_by_ik27,
+            raw_ids=raw_ids,
+            official_series=official_series,
+            max_abs_spearman=max_abs_spearman,
+            max_series_adj_diff=max_series_adj_diff,
+        )
+        seen_perms.add(perm)
+        repeat_stats[f"repeat{rid}"] = stat
+    if len(seen_perms) != len(repeat_ids):
+        raise ValueError(f"{task_key} repeats must produce pairwise distinct permutations.")
+    hit_count = sum(1 for r in gt_rows if r["is_hit"] == "True")
+    expected_hits = cfg.get("expected_hits")
+    if expected_hits is not None and hit_count != int(expected_hits):
+        raise ValueError(f"{task_key} expected {int(expected_hits)} hits, got {hit_count}.")
+    return {
+        "pool_size": expected_size,
+        "repeat_count": len(repeat_ids),
+        "hit_count": hit_count,
+        "repeats": repeat_stats,
+    }
+
+
+def _verify_t5_dev_split(paths: Any, priv_mf: dict[str, Any]) -> dict[str, Any]:
+    dev_path = paths.private_gt / "t5_openadmet_hlm" / "dev_train_3759.csv"
+    if not dev_path.is_file():
+        raise FileNotFoundError(f"Missing T5 dev train split: {dev_path}")
+    dev_rows = _read_csv_dicts(dev_path)
+    t5_gt_rows = _read_csv_dicts(paths.private_gt / "t5_openadmet_hlm" / "ground_truth.csv")
+    dev_27 = {r["inchikey_27"] for r in dev_rows}
+    dev_14 = {r["inchikey_14"] for r in dev_rows}
+    gt_27 = {r["inchikey_27"] for r in t5_gt_rows}
+    gt_14 = {r["inchikey_14"] for r in t5_gt_rows}
+    if dev_27 & gt_27 or dev_14 & gt_14:
+        raise ValueError("Overlap detected between private dev_train_3759 and T5 test pool.")
+    dev_meta = priv_mf.get("metadata", {}).get("dev_train_3759", {})
+    if not dev_meta or int(dev_meta.get("row_count", 0)) != len(dev_rows):
+        raise ValueError("Manifest metadata for dev_train_3759 missing or row count mismatch.")
+    return dev_meta
+
+
 def verify_stage1_isolation(
     data_root: Path | str,
     tasks_cfg: dict[str, Any],
@@ -441,98 +571,20 @@ def verify_stage1_isolation(
         raise ValueError(f"Unexpected unlisted files found in processed/: {extra}")
 
     repeat_ids = [int(spec["repeat_id"]) for spec in tasks_cfg["protocol"]["repeat_seeds"]]
-    task_results: dict[str, Any] = {}
     proc_mf_text = (paths.processed / "stage1_processed_manifest.json").read_text(encoding="utf-8")
-
-    for task_key, cfg in tasks_cfg["tasks"].items():
-        gt_rows = _read_csv_dicts(paths.private_gt / task_key / "ground_truth.csv")
-        gt_by_ik27 = {r["inchikey_27"]: r for r in gt_rows}
-        expected_size = int(cfg["expected_pool_size"])
-        if len(gt_rows) != expected_size or len(gt_by_ik27) != expected_size:
-            raise ValueError(f"{task_key} ground_truth count/uniqueness mismatch.")
-        raw_ids = {r["raw_id"] for r in gt_rows if r["raw_id"]}
-        official_series = {r["official_series"] for r in gt_rows if r["official_series"]}
-        _scan_public_text_for_leaks(
-            proc_mf_text, raw_ids, official_series, "stage1_processed_manifest.json"
+    task_results = {
+        task_key: _verify_task_isolation(
+            paths=paths,
+            task_key=task_key,
+            cfg=cfg,
+            repeat_ids=repeat_ids,
+            proc_mf_text=proc_mf_text,
+            max_abs_spearman=max_abs_spearman,
+            max_series_adj_diff=max_series_adj_diff,
         )
-        prefix = str(cfg["cand_id_prefix"])
-        seen_perms: set[tuple[str, ...]] = set()
-        repeat_stats: dict[str, Any] = {}
-        for rid in repeat_ids:
-            pub_path = paths.processed / task_key / f"pool_repeat{rid}.csv"
-            map_path = paths.private_gt / task_key / f"repeat{rid}_mapping.csv"
-            pub_header, pub_n = _csv_header_and_count(pub_path)
-            if pub_header != PUBLIC_POOL_COLUMNS:
-                raise ValueError(f"{pub_path} columns must be {PUBLIC_POOL_COLUMNS}.")
-            if pub_n != expected_size:
-                raise ValueError(f"{pub_path} expected {expected_size} rows, got {pub_n}.")
-            _scan_public_text_for_leaks(
-                pub_path.read_text(encoding="utf-8"), raw_ids, official_series, str(pub_path)
-            )
-            pub_rows = _read_csv_dicts(pub_path)
-            map_rows = _read_csv_dicts(map_path)
-            if len(map_rows) != expected_size:
-                raise ValueError(f"{map_path} row count mismatch.")
-            expected_cids = [f"{prefix}_R{rid}_{pos:04d}" for pos in range(1, expected_size + 1)]
-            if [r["cand_id"] for r in pub_rows] != expected_cids:
-                raise ValueError(f"{pub_path} cand_id sequence mismatch.")
-            if [r["cand_id"] for r in map_rows] != expected_cids:
-                raise ValueError(f"{map_path} cand_id sequence mismatch.")
-            if any(cid in raw_ids for cid in expected_cids):
-                raise ValueError(f"{pub_path} cand_id collided with raw_id.")
-            perm = tuple(r["inchikey_27"] for r in map_rows)
-            if set(perm) != set(gt_by_ik27):
-                raise ValueError(f"{map_path} failed 1-to-1 bijection with ground_truth.")
-            for pub_r, map_r in zip(pub_rows, map_rows):
-                gt_r = gt_by_ik27[map_r["inchikey_27"]]
-                if pub_r["smiles"] != gt_r["standardized_smiles"]:
-                    raise ValueError(f"SMILES mismatch in {pub_path} for {pub_r['cand_id']}.")
-            seen_perms.add(perm)
-            raw_idxs = [float(r["raw_row_index"]) for r in map_rows]
-            shuf_pos = [float(r["shuffled_pos"]) for r in map_rows]
-            rho = spearman_rank_corr(shuf_pos, raw_idxs)
-            if expected_size >= 50 and abs(rho) >= max_abs_spearman:
-                raise ValueError(f"{task_key} repeat {rid} Spearman |rho|={abs(rho):.3f} too high.")
-            if expected_size < 50 and raw_idxs == sorted(raw_idxs):
-                raise ValueError(f"{task_key} repeat {rid} matches sorted raw row order.")
-            stat: dict[str, Any] = {"spearman_rho": rho, "abs_spearman_rho": abs(rho)}
-            if official_series:
-                seq = [gt_by_ik27[r["inchikey_27"]]["official_series"] for r in map_rows]
-                adj = series_adjacency_stats(seq)
-                if expected_size >= 50 and adj["abs_diff"] >= max_series_adj_diff:
-                    raise ValueError(
-                        f"{task_key} repeat {rid} adjacent series clustering detected: {adj}"
-                    )
-                stat["series_adjacency"] = adj
-            repeat_stats[f"repeat{rid}"] = stat
-        if len(seen_perms) != len(repeat_ids):
-            raise ValueError(f"{task_key} repeats must produce pairwise distinct permutations.")
-        hit_count = sum(1 for r in gt_rows if r["is_hit"] == "True")
-        expected_hits = cfg.get("expected_hits")
-        if expected_hits is not None and hit_count != int(expected_hits):
-            raise ValueError(f"{task_key} expected {int(expected_hits)} hits, got {hit_count}.")
-        task_results[task_key] = {
-            "pool_size": expected_size,
-            "repeat_count": len(repeat_ids),
-            "hit_count": hit_count,
-            "repeats": repeat_stats,
-        }
-
-    dev_path = paths.private_gt / "t5_openadmet_hlm" / "dev_train_3759.csv"
-    if not dev_path.is_file():
-        raise FileNotFoundError(f"Missing T5 dev train split: {dev_path}")
-    dev_rows = _read_csv_dicts(dev_path)
-    t5_gt_rows = _read_csv_dicts(paths.private_gt / "t5_openadmet_hlm" / "ground_truth.csv")
-    dev_27 = {r["inchikey_27"] for r in dev_rows}
-    dev_14 = {r["inchikey_14"] for r in dev_rows}
-    gt_27 = {r["inchikey_27"] for r in t5_gt_rows}
-    gt_14 = {r["inchikey_14"] for r in t5_gt_rows}
-    if dev_27 & gt_27 or dev_14 & gt_14:
-        raise ValueError("Overlap detected between private dev_train_3759 and T5 test pool.")
-    dev_meta = priv_mf.get("metadata", {}).get("dev_train_3759", {})
-    if not dev_meta or int(dev_meta.get("row_count", 0)) != len(dev_rows):
-        raise ValueError("Manifest metadata for dev_train_3759 missing or row count mismatch.")
-
+        for task_key, cfg in tasks_cfg["tasks"].items()
+    }
+    dev_meta = _verify_t5_dev_split(paths, priv_mf)
     return {
         "status": "PASSED",
         "processed_files_verified": proc_count,

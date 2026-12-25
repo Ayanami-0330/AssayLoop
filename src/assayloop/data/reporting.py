@@ -4,16 +4,11 @@ from __future__ import annotations
 
 from typing import Any, Sequence
 
+from assayloop.utils.common import fmt_float as _fmt
+from assayloop.utils.common import fmt_pct as _pct
+
 _SPLIT_ORDER = ("t1_mmp8", "t2_fxa", "t5_train", "t5_test_ml_ready", "t5_test_full")
 _Q_KEYS = ("min", "p05", "p10", "p15", "p20", "p25", "p50", "p75", "p90", "p95", "max")
-
-
-def _fmt(val: float | None, digits: int = 2) -> str:
-    return "n/a" if val is None else f"{val:.{digits}f}"
-
-
-def _pct(ratio: float) -> str:
-    return f"{ratio * 100:.1f}%"
 
 
 def _ratio(val: float | None, suffix: str = "x", digits: int = 2) -> str:
@@ -53,7 +48,7 @@ def _executive_overview(report: dict[str, Any]) -> list[str]:
     cens = report["t5_zeros_and_censoring"]
     rac = report["racemate_triplets"]
     piles = report["floor_pileups"]
-    reg_782_5 = next(r for r in reg["test_ml_ready_782"]["thresholds"] if r["threshold"] == 5.0)
+    reg_782_45 = next(r for r in reg["test_ml_ready_782"]["thresholds"] if r["threshold"] == 4.5)
     reg_1010_45 = next(r for r in reg["test_full_1010"]["thresholds"] if r["threshold"] == 4.5)
     t1_enum = t1["structural_quality"]["entities_needing_3d_stereo_enumeration"]
     t2_enum = t2["structural_quality"]["entities_needing_3d_stereo_enumeration"]
@@ -96,12 +91,11 @@ def _executive_overview(report: dict[str, Any]) -> list[str]:
         ),
         (
             f"- **T5 `{reg['cutoff_id']}` assay reporting cliff and LLOQ hit cutoff**: "
-            f"In the ML-ready `782` subset at `<= 5.0 mL/min/kg`, the hit rate drops from "
-            f"**{_pct(reg_782_5['pre_rate'])}** "
-            f"({reg_782_5['pre_hits']}/{reg_782_5['pre_total']}) pre-cutoff to "
-            f"**{_pct(reg_782_5['post_rate'])}** "
-            f"({reg_782_5['post_hits']}/{reg_782_5['post_total']}) post-cutoff "
-            f"({_ratio(reg_782_5['pre_to_post_ratio'], 'x', 2)} cliff). "
+            f"In the ML-ready `782` subset at `<= 4.5 mL/min/kg`, the hit rate drops from "
+            f"**{_pct(reg_782_45['pre_rate'])}** "
+            f"({reg_782_45['pre_hits']}/{reg_782_45['pre_total']}) pre-cutoff to "
+            f"**{_pct(reg_782_45['post_rate'])}** "
+            f"({reg_782_45['post_hits']}/{reg_782_45['post_total']}) post-cutoff. "
             f"Restoring the full `1,010` pool at the assay LLOQ cutoff `<= 4.5 mL/min/kg` "
             f"yields **{_pct(reg_1010_45['pre_rate'])}** "
             f"({reg_1010_45['pre_hits']}/{reg_1010_45['pre_total']}) pre-cutoff and "

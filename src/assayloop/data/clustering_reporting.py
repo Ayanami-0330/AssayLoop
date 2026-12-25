@@ -6,6 +6,11 @@ from typing import Any
 
 from assayloop.data.clustering import AGGLOM_CUTOFFS
 from assayloop.data.reporting import render_md_table
+from assayloop.utils.common import fmt_float, fmt_pct
+
+
+def _fmt(val: float | None, digits: int = 3) -> str:
+    return fmt_float(val, digits=digits)
 
 
 def _cutoff_range_label() -> str:
@@ -15,21 +20,16 @@ def _cutoff_range_label() -> str:
 def _format_structural_cells(st: dict[str, Any]) -> list[Any]:
     return [
         st["n_clusters"],
-        _pct(st["largest_cluster_fraction"]),
-        _pct(st["singleton_fraction"]),
+        fmt_pct(st["largest_cluster_fraction"]),
+        fmt_pct(st["singleton_fraction"]),
         st["size_ge_15_cluster_count"],
-        _pct(st["size_ge_15_coverage"]),
-        _pct(st["inter_leakage_rates"]["0.60"]),
-        _pct(st["nn_inversion_rate"]),
+        fmt_pct(st["size_ge_15_coverage"]),
+        fmt_pct(st["inter_leakage_rates"]["0.60"]),
+        fmt_pct(st["nn_inversion_rate"]),
     ]
 
 
-def _fmt(val: float | None, digits: int = 3) -> str:
-    return "n/a" if val is None else f"{val:.{digits}f}"
-
-
-def _pct(ratio: float) -> str:
-    return f"{ratio * 100:.1f}%"
+_pct = fmt_pct
 
 
 def _overview(report: dict[str, Any]) -> list[str]:

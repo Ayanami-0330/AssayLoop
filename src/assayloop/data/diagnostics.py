@@ -3,18 +3,18 @@
 from __future__ import annotations
 
 import math
-import re
 from collections import Counter
 from typing import Any, Sequence
 
 from assayloop.data.audit import StandardizedRecord
 from assayloop.data.chemistry import AssayMeasurement, parse_assay_measurement
+from assayloop.utils.common import parse_numeric_id
 
 DEFAULT_ZERO_TOL = 1e-12
 DEFAULT_FLOOR_TOL = 1e-9
 DEFAULT_T5_REGIME_CUTOFF_ID = "E-0021088"
-DEFAULT_T5_CANDIDATE_THRESHOLDS = (4.5, 5.0, 8.6, 10.0, 15.0, 18.9, 20.0, 23.6, 25.0)
-DEFAULT_REGIME_THRESHOLDS = (4.5, 5.0, 8.6, 10.0, 15.0, 20.0)
+DEFAULT_T5_CANDIDATE_THRESHOLDS = (4.5, 8.6, 10.2, 15.6, 18.9)
+DEFAULT_REGIME_THRESHOLDS = (4.5, 8.6, 10.2, 15.6, 18.9)
 _QUANTILES = (
     ("min", 0.0),
     ("p05", 0.05),
@@ -28,7 +28,6 @@ _QUANTILES = (
     ("p95", 0.95),
     ("max", 1.0),
 )
-_NUMERIC_ID_RE = re.compile(r"(\d+)$")
 
 
 def _index_unique_rows(
@@ -119,13 +118,6 @@ def _summarize_pool(
         "quantiles": quantiles,
         "candidate_thresholds": _evaluate_thresholds(measurements, thresholds),
     }
-
-
-def _parse_numeric_id(record_id: str) -> int:
-    match = _NUMERIC_ID_RE.search(record_id.strip())
-    if match is None:
-        raise ValueError(f"Expected numeric suffix in identifier '{record_id}'.")
-    return int(match.group(1))
 
 
 def _build_censoring_matrix(
@@ -286,11 +278,11 @@ def audit_t5_regime_shift(
     thresholds: Sequence[float] = DEFAULT_REGIME_THRESHOLDS,
 ) -> dict[str, Any]:
     """Compare pre- vs post-cutoff hit rates across the 782 subset and full 1,010 test pool."""
-    cutoff_num = _parse_numeric_id(cutoff_id)
+    cutoff_num = parse_numeric_id(cutoff_id)
 
     def _compare(records: Sequence[StandardizedRecord]) -> dict[str, Any]:
-        pre = [r.measurement for r in records if _parse_numeric_id(r.record_id) <= cutoff_num]
-        post = [r.measurement for r in records if _parse_numeric_id(r.record_id) > cutoff_num]
+        pre = [r.measurement for r in records if parse_numeric_id(r.record_id) <= cutoff_num]
+        post = [r.measurement for r in records if parse_numeric_id(r.record_id) > cutoff_num]
         pre_evals = _evaluate_thresholds(pre, thresholds)
         post_evals = _evaluate_thresholds(post, thresholds)
         rows = []

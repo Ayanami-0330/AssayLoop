@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import importlib.metadata
 import json
 import platform
 import sys
@@ -28,6 +27,7 @@ from assayloop.data import (
     standardize_smiles_chembl,
     summarize_racemate_triplets,
 )
+from assayloop.utils.common import package_version
 from assayloop.utils.hashing import verify_data_manifest
 
 _TRACKED_PACKAGES = (
@@ -39,11 +39,11 @@ _TRACKED_PACKAGES = (
 )
 
 
-def _pkg_ver(name: str) -> str:
-    try:
-        return importlib.metadata.version(name)
-    except importlib.metadata.PackageNotFoundError:
-        return "not_installed"
+def _t5_thresholds_from_cfg(t5_cfg: dict[str, Any]) -> tuple[float, ...]:
+    specs = t5_cfg.get("optimization", {}).get("sensitivity_thresholds")
+    if not specs:
+        return DEFAULT_T5_CANDIDATE_THRESHOLDS
+    return tuple(float(item["value"]) for item in specs)
 
 
 def _load_and_audit_potency_task(
@@ -116,7 +116,8 @@ def run_stage1_audit(
     t5_782_rep, t5_782_ent = audit_split_records(t5_te_782_recs, split_name="t5_test_ml_ready")
     t5_1010_rep, t5_1010_ent = audit_split_records(t5_te_full_recs, split_name="t5_test_full")
 
-    pkgs = {label: _pkg_ver(dist) for label, dist in _TRACKED_PACKAGES}
+    pkgs = {label: package_version(dist) for label, dist in _TRACKED_PACKAGES}
+    t5_thresholds = _t5_thresholds_from_cfg(t5_cfg)
     report = {
         "schema_version": 2,
         "manifest_verification": manifest,
@@ -147,9 +148,13 @@ def run_stage1_audit(
             id_col=c_id,
             target_col=c_tgt,
             zero_tol=DEFAULT_ZERO_TOL,
-            candidate_thresholds=DEFAULT_T5_CANDIDATE_THRESHOLDS,
+            candidate_thresholds=t5_thresholds,
         ),
-        "t5_regime_shift": audit_t5_regime_shift(t5_te_782_recs, t5_te_full_recs),
+        "t5_regime_shift": audit_t5_regime_shift(
+            t5_te_782_recs,
+            t5_te_full_recs,
+            thresholds=t5_thresholds,
+        ),
         "racemate_triplets": {"t1_mmp8": t1_trip, "t2_fxa": t2_trip},
         "floor_pileups": {"t1_mmp8": t1_pile, "t2_fxa": t2_pile},
     }

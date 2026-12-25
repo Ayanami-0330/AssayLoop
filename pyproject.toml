@@ -20,8 +20,8 @@ curation = [
     "pandas>=2.0",
     "numpy>=1.24",
     "scipy>=1.10",
-    "rdkit",
-    "chembl_structure_pipeline",
+    "rdkit>=2024.3",
+    "chembl_structure_pipeline>=1.2",
 ]
 eval = [
     "pandas>=2.0",

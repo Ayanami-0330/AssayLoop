@@ -237,8 +237,14 @@ def select_primary_clustering(
     structural_summaries: dict[str, dict[str, Any]],
     *,
     candidate_prefix: str = PRIMARY_CLUSTERING_PREFIX,
+    guardrails: dict[str, float | int] | None = None,
 ) -> dict[str, Any]:
     """Select macro series cutoff in one clustering family by max mean Silhouette."""
+    g = guardrails or {}
+    max_singleton = float(g.get("max_singleton_fraction", GUARDRAIL_MAX_SINGLETON_FRACTION))
+    min_size15_cov = float(g.get("min_size_ge_15_coverage", GUARDRAIL_MIN_SIZE15_COVERAGE))
+    min_size15_cnt = int(g.get("min_size_ge_15_cluster_count", GUARDRAIL_MIN_SIZE15_CLUSTERS))
+    max_largest = float(g.get("max_largest_cluster_fraction", GUARDRAIL_MAX_LARGEST_FRACTION))
     candidates = {
         method: summary
         for method, summary in sorted(structural_summaries.items())
@@ -256,10 +262,10 @@ def select_primary_clustering(
         size15_cnt = int(summary["size_ge_15_cluster_count"])
         largest_frac = float(summary["largest_cluster_fraction"])
         checks = {
-            "singleton_fraction_le_025": singleton_frac <= GUARDRAIL_MAX_SINGLETON_FRACTION,
-            "size_ge_15_coverage_ge_050": size15_cov >= GUARDRAIL_MIN_SIZE15_COVERAGE,
-            "size_ge_15_cluster_count_ge_5": size15_cnt >= GUARDRAIL_MIN_SIZE15_CLUSTERS,
-            "largest_cluster_fraction_le_050": largest_frac <= GUARDRAIL_MAX_LARGEST_FRACTION,
+            "singleton_fraction_le_limit": singleton_frac <= max_singleton,
+            "size_ge_15_coverage_ge_limit": size15_cov >= min_size15_cov,
+            "size_ge_15_cluster_count_ge_limit": size15_cnt >= min_size15_cnt,
+            "largest_cluster_fraction_le_limit": largest_frac <= max_largest,
         }
         passed_cnt = sum(1 for ok in checks.values() if ok)
         admissible = passed_cnt == len(checks)
@@ -296,10 +302,10 @@ def select_primary_clustering(
         "selection_mode": "admissible_best" if admissible_count > 0 else "guardrail_fallback",
         "selection_criterion": "max_mean_silhouette_under_guardrails",
         "guardrail_thresholds": {
-            "max_singleton_fraction": GUARDRAIL_MAX_SINGLETON_FRACTION,
-            "min_size_ge_15_coverage": GUARDRAIL_MIN_SIZE15_COVERAGE,
-            "min_size_ge_15_cluster_count": GUARDRAIL_MIN_SIZE15_CLUSTERS,
-            "max_largest_cluster_fraction": GUARDRAIL_MAX_LARGEST_FRACTION,
+            "max_singleton_fraction": max_singleton,
+            "min_size_ge_15_coverage": min_size15_cov,
+            "min_size_ge_15_cluster_count": min_size15_cnt,
+            "max_largest_cluster_fraction": max_largest,
         },
         "ranking": ranked,
     }
@@ -532,6 +538,9 @@ def cluster_agglomerative_tanimoto(
 def run_clustering_method_grid(
     items: Sequence[tuple[str, str, str]],
     sim_matrix: Sequence[Sequence[float]],
+    *,
+    butina_cutoffs: Sequence[float] = BUTINA_CUTOFFS,
+    agglom_cutoffs: Sequence[float] = AGGLOM_CUTOFFS,
 ) -> tuple[list[str], list[list[float]], dict[str, dict[str, str]]]:
     """Execute the full Murcko, Butina, and agglomerative clustering grid in canonical order."""
     ordered_items = sorted(items, key=lambda triple: triple[0])
@@ -545,10 +554,10 @@ def run_clustering_method_grid(
         "murcko_exact": murcko_exact,
         "murcko_generic": murcko_generic,
     }
-    for cutoff in BUTINA_CUTOFFS:
+    for cutoff in butina_cutoffs:
         name = f"butina_d{int(round(cutoff * 100)):02d}"
         methods[name] = cluster_butina(canon_keys, canon_sim, dist_cutoff=cutoff)
-    for cutoff in AGGLOM_CUTOFFS:
+    for cutoff in agglom_cutoffs:
         tag = f"{int(round(cutoff * 100)):02d}"
         methods[f"agg_avg_d{tag}"] = cluster_agglomerative_tanimoto(
             canon_keys, canon_sim, dist_cutoff=cutoff, linkage_method="average"
