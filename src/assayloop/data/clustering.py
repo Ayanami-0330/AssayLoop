@@ -8,7 +8,8 @@ from collections import Counter
 from typing import Any, Sequence
 
 BUTINA_CUTOFFS = (0.30, 0.40, 0.50, 0.60, 0.65)
-AGGLOM_CUTOFFS = (0.55, 0.60, 0.65, 0.70, 0.75)
+AGGLOM_CUTOFFS = (0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75)
+PRIMARY_CLUSTERING_PREFIX = "agg_avg_"
 LEAKAGE_THRESHOLDS = (0.50, 0.60, 0.70)
 GUARDRAIL_MAX_SINGLETON_FRACTION = 0.25
 GUARDRAIL_MIN_SIZE15_COVERAGE = 0.50
@@ -231,12 +232,19 @@ def summarize_structural_partition(
 
 def select_primary_clustering(
     structural_summaries: dict[str, dict[str, Any]],
+    *,
+    candidate_prefix: str = PRIMARY_CLUSTERING_PREFIX,
 ) -> dict[str, Any]:
-    """Select primary clustering by mean Silhouette under Stage-3 testability guardrails."""
-    if not structural_summaries:
-        raise ValueError("structural_summaries must be non-empty.")
+    """Select cutoff within one standard clustering family by max mean Silhouette."""
+    candidates = {
+        method: summary
+        for method, summary in sorted(structural_summaries.items())
+        if method.startswith(candidate_prefix)
+    }
+    if not candidates:
+        raise ValueError(f"No structural summaries match candidate_prefix='{candidate_prefix}'.")
     ranked: list[dict[str, Any]] = []
-    for method, summary in sorted(structural_summaries.items()):
+    for method, summary in candidates.items():
         silhouette = float(summary["silhouette_score"])
         size15_cov = float(summary["size_ge_15_coverage"])
         leak_060 = float(summary["inter_leakage_rates"]["0.60"])
@@ -277,6 +285,8 @@ def select_primary_clustering(
     )
     admissible_count = sum(1 for row in ranked if row["admissible"])
     return {
+        "candidate_prefix": candidate_prefix,
+        "candidate_count": len(ranked),
         "selected_method": str(ranked[0]["method"]),
         "selected_silhouette": float(ranked[0]["silhouette_score"]),
         "admissible_count": admissible_count,

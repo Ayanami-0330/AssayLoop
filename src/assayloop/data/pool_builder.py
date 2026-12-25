@@ -507,10 +507,14 @@ def verify_stage1_isolation(
             repeat_stats[f"repeat{rid}"] = stat
         if len(seen_perms) != len(repeat_ids):
             raise ValueError(f"{task_key} repeats must produce pairwise distinct permutations.")
+        hit_count = sum(1 for r in gt_rows if r["is_hit"] == "True")
+        expected_hits = cfg.get("expected_hits")
+        if expected_hits is not None and hit_count != int(expected_hits):
+            raise ValueError(f"{task_key} expected {int(expected_hits)} hits, got {hit_count}.")
         task_results[task_key] = {
             "pool_size": expected_size,
             "repeat_count": len(repeat_ids),
-            "hit_count": sum(1 for r in gt_rows if r["is_hit"] == "True"),
+            "hit_count": hit_count,
             "repeats": repeat_stats,
         }
 

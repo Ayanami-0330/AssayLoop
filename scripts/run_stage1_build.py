@@ -357,6 +357,7 @@ def run_stage1_build(
         manifest_filename="stage1_private_manifest.json",
         metadata={
             "repeat_seeds": repeat_seeds,
+            "t5_primary_clustering_family": t5_selection["candidate_prefix"],
             "t5_primary_cluster_method": t5_primary_method,
             "t5_primary_silhouette": float(t5_selection["selected_silhouette"]),
             "dev_train_3759": {

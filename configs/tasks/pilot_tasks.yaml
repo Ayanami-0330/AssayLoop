@@ -50,6 +50,7 @@ tasks:
     expected_hits: 49
     primary_grouping_source: official_series
     special_notes:
+      - "RetroDMTA (Mas et al., Digital Discovery 2026, Table 1) sets MMP-8 pIC50 LTV at 8.5."
       - "Active site contains catalytic Zn2+ and structural Ca2+ ions (Risk 2)."
       - "Stage 1 verified 114/430 records near pIC50=4.0 (110/114 in Pyrimidine_bisamide)."
       - "Stage 2 memo: 123/430 entities have unspecified chirality; enumerate isomers (maxIsomers=8)."
@@ -81,6 +82,8 @@ tasks:
     expected_hits: 80
     primary_grouping_source: official_series
     special_notes:
+      - "RetroDMTA (Mas et al., Digital Discovery 2026, Table 1) sets FXa pKi LTV at 8.5."
+      - "RetroDMTA Refs [26-30] cite the 5 original Sanofi FXa papers for Stage 2 H1 PDB audit."
       - "15 official chemical series including 7 zero-hit series and high-yield small series."
       - "Stage 1 verified 5/1015 records at exact pKi=4.0."
       - "Stage 2 memo: 105/1015 entities have unspecified chirality; enumerate isomers (maxIsomers=8)."
@@ -119,10 +122,13 @@ tasks:
     expected_early_censored_train_rows: 48
     expected_pool_size: 1010
     expected_hits: 254
-    primary_grouping_source: algorithmic_calibrated
+    primary_grouping_source: upgma_silhouette
+    primary_clustering_family: "agg_avg_"
     special_notes:
+      - "OpenADMET-ExpansionRx (Castellanos et al., ChemRxiv 2026, Table 1/2 & Appendix 1) confirms HLM CLint unit mL/min/kg and 280 (5.8%) censored measurements."
       - "Full 1,010 test pool restores 213 '< 4.5' and 15 '> 252.5' records from expansion_data_raw.csv."
       - "Hit threshold <= 4.5 mL/min/kg eliminates the E-0021088 assay reporting cliff (254/1,010 hits)."
       - "15 pre-cutoff plain '0' test records are retained as valid low-clearance hits and flagged in private_gt."
       - "Early exact dev split (3,759 rows, 98.7% of 3,807 early assayed) stays exclusively in private_gt."
-      - "Stage 3 memo: freeze uniform B3 handling of '< 4.5' and '> 252.5'; Stage 4 returns literal strings."
+      - "Stage 2 R2 memo: Castellanos et al. (2026, Section 4.4) reports negative R2 for public zero-shot models."
+      - "Stage 3 memo: adopt paired-difference bootstrap (Castellanos et al. 2026, Section 3.4) and freeze uniform B3 handling of '< 4.5' and '> 252.5'; Stage 4 returns literal strings."

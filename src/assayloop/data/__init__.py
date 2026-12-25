@@ -20,6 +20,7 @@ from assayloop.data.chemistry import (
     standardize_smiles_chembl,
 )
 from assayloop.data.clustering import (
+    PRIMARY_CLUSTERING_PREFIX,
     cluster_agglomerative_tanimoto,
     cluster_butina,
     cluster_murcko_scaffolds,
@@ -78,6 +79,7 @@ __all__ = [
     "DEFAULT_ZERO_TOL",
     "Entity27Summary",
     "InChILayers",
+    "PRIMARY_CLUSTERING_PREFIX",
     "StandardizedMol",
     "StandardizedRecord",
     "StereoProfile",

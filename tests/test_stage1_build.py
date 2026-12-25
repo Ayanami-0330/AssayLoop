@@ -108,6 +108,7 @@ def _mini_tasks_cfg(pool_size: int = 4) -> dict[str, Any]:
                 "cand_id_prefix": "T1",
                 "domain": "potency",
                 "expected_pool_size": pool_size,
+                "expected_hits": 1,
                 "optimization": {"hit_threshold": 8.5, "threshold_operator": ">="},
             },
             "t2_fxa": {
@@ -115,6 +116,7 @@ def _mini_tasks_cfg(pool_size: int = 4) -> dict[str, Any]:
                 "cand_id_prefix": "T2",
                 "domain": "potency",
                 "expected_pool_size": pool_size,
+                "expected_hits": 1,
                 "optimization": {"hit_threshold": 8.5, "threshold_operator": ">="},
             },
             "t5_openadmet_hlm": {
@@ -122,6 +124,7 @@ def _mini_tasks_cfg(pool_size: int = 4) -> dict[str, Any]:
                 "cand_id_prefix": "T5",
                 "domain": "admet_metabolism",
                 "expected_pool_size": pool_size,
+                "expected_hits": 1,
                 "optimization": {"hit_threshold": 4.5, "threshold_operator": "<="},
             },
         },
@@ -231,7 +234,14 @@ def test_shuffle_first_anonymization_uniqueness_and_reproducibility() -> None:
 
 @pytest.mark.parametrize(
     "mode",
-    ["extra_col", "raw_id_leak", "series_leak", "unshuffled_order", "dev_overlap"],
+    [
+        "extra_col",
+        "raw_id_leak",
+        "series_leak",
+        "unshuffled_order",
+        "dev_overlap",
+        "hit_count_mismatch",
+    ],
 )
 def test_verify_stage1_isolation_catches_all_leakage_modes(
     tmp_path: Path,
@@ -280,6 +290,17 @@ def test_verify_stage1_isolation_catches_all_leakage_modes(
             )
             writer.writeheader()
             writer.writerows(dev_rows)
+    elif mode == "hit_count_mismatch":
+        gt_t1 = root / "private_gt" / "t1_mmp8" / "ground_truth.csv"
+        with gt_t1.open("r", encoding="utf-8", newline="") as handle:
+            gt_rows = list(csv.DictReader(handle))
+        gt_rows[-1]["is_hit"] = "True"
+        with gt_t1.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(
+                handle, fieldnames=list(gt_rows[0].keys()), lineterminator="\n"
+            )
+            writer.writeheader()
+            writer.writerows(gt_rows)
 
     # Re-sign manifests for semantic leak checks so verification hits the leak rule directly.
     proc_rels = [
@@ -434,26 +455,33 @@ def test_clustering_metrics_and_label_free_selection_invariance() -> None:
         "nn_inversion_rate": 0.08,
     }
     summaries = {
-        "mega_collapsed": collapsed,
-        "coarse_lo_sil": admissible_lo,
-        "balanced_hi_sil": admissible_hi,
+        "agg_avg_mega_collapsed": collapsed,
+        "agg_avg_coarse_lo_sil": admissible_lo,
+        "agg_avg_balanced_hi_sil": admissible_hi,
+        "agg_comp_d55": {**admissible_hi, "silhouette_score": 0.99},
     }
     sel = select_primary_clustering(summaries)
-    assert sel["selected_method"] == "balanced_hi_sil"
+    assert sel["candidate_prefix"] == "agg_avg_"
+    assert sel["candidate_count"] == 3
+    assert sel["selected_method"] == "agg_avg_balanced_hi_sil"
     assert sel["selected_silhouette"] == pytest.approx(0.31)
     assert sel["admissible_count"] == 2
     assert sel["selection_mode"] == "admissible_best"
+    assert all(row["method"].startswith("agg_avg_") for row in sel["ranking"])
+
+    with pytest.raises(ValueError, match="candidate_prefix"):
+        select_primary_clustering(summaries, candidate_prefix="missing_")
 
     # Deterministic fallback ranks by guardrails passed, then Silhouette, then name.
     fb = select_primary_clustering(
         {
-            "mega_collapsed": collapsed,
-            "partial_hi": {
+            "agg_avg_mega_collapsed": collapsed,
+            "agg_avg_partial_hi": {
                 **admissible_hi,
                 "size_ge_15_cluster_count": 4,
                 "silhouette_score": 0.42,
             },
-            "partial_lo": {
+            "agg_avg_partial_lo": {
                 **admissible_lo,
                 "size_ge_15_cluster_count": 4,
                 "silhouette_score": 0.15,
@@ -461,7 +489,7 @@ def test_clustering_metrics_and_label_free_selection_invariance() -> None:
         }
     )
     assert fb["selection_mode"] == "guardrail_fallback"
-    assert fb["selected_method"] == "partial_hi"
+    assert fb["selected_method"] == "agg_avg_partial_hi"
 
     # Flipping hit labels leaves selection untouched while updating post-hoc hit summary.
     labels = ["G1"] * 15 + ["G2"] * 15
@@ -568,6 +596,7 @@ def test_run_stage1_build_cli_end_to_end_fake_chemistry(tmp_path: Path) -> None:
                         "optimization": {"hit_threshold": 8.5, "threshold_operator": ">="},
                         "expected_raw_rows": 12,
                         "expected_pool_size": 12,
+                        "expected_hits": 2,
                     },
                     "t2_fxa": {
                         "code": "T2",
@@ -584,6 +613,7 @@ def test_run_stage1_build_cli_end_to_end_fake_chemistry(tmp_path: Path) -> None:
                         "optimization": {"hit_threshold": 8.5, "threshold_operator": ">="},
                         "expected_raw_rows": 12,
                         "expected_pool_size": 12,
+                        "expected_hits": 2,
                     },
                     "t5_openadmet_hlm": {
                         "code": "T5",
@@ -604,6 +634,7 @@ def test_run_stage1_build_cli_end_to_end_fake_chemistry(tmp_path: Path) -> None:
                         "expected_censored_test_rows": 2,
                         "expected_early_censored_train_rows": 48,
                         "expected_pool_size": 12,
+                        "expected_hits": 2,
                     },
                 },
             }
@@ -651,7 +682,11 @@ def test_run_stage1_build_cli_end_to_end_fake_chemistry(tmp_path: Path) -> None:
         ordered = sorted(items, key=lambda triple: triple[0])
         keys = [t[0] for t in ordered]
         cmap = {k: f"CL_{idx // 2}" for idx, k in enumerate(keys)}
-        return keys, sim_matrix, {"demo_a": cmap, "demo_b": cmap}
+        return keys, sim_matrix, {
+            "agg_avg_d60": cmap,
+            "agg_avg_d70": cmap,
+            "agg_comp_d55": cmap,
+        }
 
     def fake_cross_nn(
         query_items: list[tuple[str, str]],
@@ -675,12 +710,14 @@ def test_run_stage1_build_cli_end_to_end_fake_chemistry(tmp_path: Path) -> None:
     assert "blind_selection" in out["report"]["t2_clustering"]
     assert "official_structural" in out["report"]["t2_clustering"]
     assert "selected_silhouette" in out["report"]["t5_selection"]
+    assert out["report"]["t5_selection"]["candidate_prefix"] == "agg_avg_"
     assert out["json_path"].is_file()
     assert out["md_path"].is_file()
     assert out["verification_path"].is_file()
     md = out["md_path"].read_text(encoding="utf-8")
     assert "先用大白话看结论" in md and "dev_train_3759.csv" in md
     assert "Silhouette" in md and "综合分" not in md
+    assert "三（A）" in md and "三（B）" in md and "Castellanos" in md
 
 
 def test_rdkit_scipy_safeguards_squareform_murcko_and_order_invariance() -> None:
