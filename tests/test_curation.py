@@ -36,18 +36,45 @@ def _stereo(st: int = 0, ut: int = 0, sdb: int = 0, udb: int = 0) -> StereoProfi
 
 
 def _ent(
-    ik27: str, inchi: str, val: str, rid: str, stereo: StereoProfile, frags: int = 1, idx: int = 0
+    ik27: str,
+    inchi: str,
+    val: str,
+    rid: str,
+    stereo: StereoProfile,
+    frags: int = 1,
+    idx: int = 0,
 ) -> Entity27Summary:
     ik14, b2, b3 = parse_inchikey_blocks(ik27)
     return Entity27Summary(
-        ik27, ik14, b2, b3, f"SMI_{rid}", inchi, stereo, frags, frags > 1, True, False, 0,
-        1, (idx,), (rid,), (parse_assay_measurement(val),), ("S1",), ("2025-01-01",),
+        ik27,
+        ik14,
+        b2,
+        b3,
+        f"SMI_{rid}",
+        inchi,
+        stereo,
+        frags,
+        frags > 1,
+        True,
+        False,
+        0,
+        1,
+        (idx,),
+        (rid,),
+        (parse_assay_measurement(val),),
+        ("S1",),
+        ("2025-01-01",),
     )
 
 
 def _rec(
-    idx: int, rid: str, val: str, outcome: str = "valid_organic", ik27: str | None = None,
-    inchi: str = "InChI=1S/C4H9NO/t2-/m0/s1", stereo: StereoProfile | None = None,
+    idx: int,
+    rid: str,
+    val: str,
+    outcome: str = "valid_organic",
+    ik27: str | None = None,
+    inchi: str = "InChI=1S/C4H9NO/t2-/m0/s1",
+    stereo: StereoProfile | None = None,
     series: str | None = "S1",
 ) -> StandardizedRecord:
     ik14 = b2 = b3 = None
@@ -56,7 +83,10 @@ def _rec(
     mol = StandardizedMol(
         record_outcome=outcome,  # type: ignore[arg-type]
         standardized_smiles=f"SMI_{rid}" if outcome == "valid_organic" else None,
-        inchikey_27=ik27, inchikey_14=ik14, inchikey_block2=b2, inchikey_block3=b3,
+        inchikey_27=ik27,
+        inchikey_14=ik14,
+        inchikey_block2=b2,
+        inchikey_block3=b3,
         standard_inchi=inchi if outcome == "valid_organic" else None,
         stereo_profile=stereo or (_stereo() if outcome == "valid_organic" else None),
         excluded_by_chembl=outcome == "chembl_excluded",
@@ -90,14 +120,31 @@ def test_assay_measurement_hit_decidability(
 
 
 def test_inchikey_and_standard_inchi_parsers() -> None:
-    assert parse_inchikey_blocks("QNAYBMKLOCPYGJ-REOHCLBHSA-N") == ("QNAYBMKLOCPYGJ", "REOHCLBHSA", "N")
-    for bad in ("SHORT-REOHCLBHSA-N", "QNAYBMKLOCPYGJ-REOHCLBHSA", "qnaybmkLocpygj-REOHCLBHSA-N"):
+    assert parse_inchikey_blocks("QNAYBMKLOCPYGJ-REOHCLBHSA-N") == (
+        "QNAYBMKLOCPYGJ",
+        "REOHCLBHSA",
+        "N",
+    )
+    for bad in (
+        "SHORT-REOHCLBHSA-N",
+        "QNAYBMKLOCPYGJ-REOHCLBHSA",
+        "qnaybmkLocpygj-REOHCLBHSA-N",
+    ):
         with pytest.raises(ValueError):
             parse_inchikey_blocks(bad)
-    lay = parse_standard_inchi_layers("InChI=1S/C3H7NO2/c1-2(4)3(5)6/p+1/b1-2+/t2-/m0/s1/i1D")
-    assert (lay.formula, lay.proton, lay.double_bond, lay.tetrahedral, lay.stereo_inversion, lay.stereo_type, lay.isotope) == (
-        "C3H7NO2", "+1", "1-2+", "2-", "0", "1", "1D"
+    lay = parse_standard_inchi_layers(
+        "InChI=1S/C3H7NO2/c1-2(4)3(5)6/p+1/b1-2+/t2-/m0/s1/i1D"
     )
+    parsed_tuple = (
+        lay.formula,
+        lay.proton,
+        lay.double_bond,
+        lay.tetrahedral,
+        lay.stereo_inversion,
+        lay.stereo_type,
+        lay.isotope,
+    )
+    assert parsed_tuple == ("C3H7NO2", "+1", "1-2+", "2-", "0", "1", "1D")
     with pytest.raises(ValueError):
         parse_standard_inchi_layers("InChI=1/CH4/h1H4")
 
@@ -108,71 +155,246 @@ def test_two_layer_conservation_mixed_groups() -> None:
         _rec(1, "EXCL", "6.0", outcome="chembl_excluded"),
         _rec(2, "M1_R1", "8.0", ik27="AAAAAAAAAAAAAA-BBBBBBBBBB-N", stereo=_stereo(st=1)),
         _rec(3, "M1_R2", "9.0", ik27="AAAAAAAAAAAAAA-BBBBBBBBBB-N", stereo=_stereo(st=1)),
-        _rec(4, "M1_U", "7.0", ik27="AAAAAAAAAAAAAA-UHFFFAOYSA-N", inchi="InChI=1S/C4H9NO", stereo=_stereo(ut=1)),
+        _rec(
+            4,
+            "M1_U",
+            "7.0",
+            ik27="AAAAAAAAAAAAAA-UHFFFAOYSA-N",
+            inchi="InChI=1S/C4H9NO",
+            stereo=_stereo(ut=1),
+        ),
         _rec(5, "M2_R1", "8.6", ik27="BBBBBBBBBBBBBB-RRRRRRRRRR-N", stereo=_stereo(st=1)),
         _rec(6, "M2_R2", "8.8", ik27="BBBBBBBBBBBBBB-RRRRRRRRRR-N", stereo=_stereo(st=1)),
-        _rec(7, "M2_S", "5.2", ik27="BBBBBBBBBBBBBB-SSSSSSSSSS-N", inchi="InChI=1S/C4H9NO/t2-/m1/s1", stereo=_stereo(st=1)),
-        _rec(8, "SOLO", "4.5", ik27="CCCCCCCCCCCCCC-UHFFFAOYSA-N", inchi="InChI=1S/C2H6O", stereo=_stereo()),
+        _rec(
+            7,
+            "M2_S",
+            "5.2",
+            ik27="BBBBBBBBBBBBBB-SSSSSSSSSS-N",
+            inchi="InChI=1S/C4H9NO/t2-/m1/s1",
+            stereo=_stereo(st=1),
+        ),
+        _rec(
+            8,
+            "SOLO",
+            "4.5",
+            ik27="CCCCCCCCCCCCCC-UHFFFAOYSA-N",
+            inchi="InChI=1S/C2H6O",
+            stereo=_stereo(),
+        ),
     ]
-    rep, entities = audit_split_records(recs, split_name="mix", hit_threshold=8.5, threshold_operator=">=")
-    l1, l2, sq = rep["layer1_records"], rep["layer2_entities"], rep["structural_quality"]
+    rep, entities = audit_split_records(
+        recs, split_name="mix", hit_threshold=8.5, threshold_operator=">="
+    )
+    l1 = rep["layer1_records"]
+    l2 = rep["layer2_entities"]
+    sq = rep["structural_quality"]
     assert l1["conserved"] and l2["conserved"]
-    assert (l1["total_records"], l1["invalid_smiles"], l1["chembl_excluded"], l1["singleton_27"], l1["exact_duplicate_27"]) == (9, 1, 1, 3, 4)
+    l1_tuple = (
+        l1["total_records"],
+        l1["invalid_smiles"],
+        l1["chembl_excluded"],
+        l1["singleton_27"],
+        l1["exact_duplicate_27"],
+    )
+    assert l1_tuple == (9, 1, 1, 3, 4)
     assert l1["threshold_discordant_27_group_count"] == 1
-    assert (len(entities), l2["singleton_14_entities"], l2["distinct_stereoisomer_14_entities"], l2["ambiguous_collision_14_entities"], l2["clean_unique_entities"]) == (5, 1, 2, 2, 3)
+    l2_tuple = (
+        len(entities),
+        l2["singleton_14_entities"],
+        l2["distinct_stereoisomer_14_entities"],
+        l2["ambiguous_collision_14_entities"],
+        l2["clean_unique_entities"],
+    )
+    assert l2_tuple == (5, 1, 2, 2, 3)
     assert sq["entities_needing_3d_stereo_enumeration"] == 1
     assert rep["ambiguous_collision_14_groups"][0]["reason"] == "chiral_vs_unspecified_stereo"
-    assert sorted(e["row_count"] for e in rep["ambiguous_collision_14_groups"][0]["entities"]) == [1, 2]
-    assert rep["distinct_stereoisomer_14_groups"][0]["pair_details"][0]["pair_type"] == "enantiomer_pair"
+    amb_counts = sorted(
+        e["row_count"] for e in rep["ambiguous_collision_14_groups"][0]["entities"]
+    )
+    assert amb_counts == [1, 2]
+    pair_type = rep["distinct_stereoisomer_14_groups"][0]["pair_details"][0]["pair_type"]
+    assert pair_type == "enantiomer_pair"
 
 
 @pytest.mark.parametrize(
     ("ent_a", "ent_b", "expected_class", "expected_reason"),
     [
-        (_ent("DDDDDDDDDDDDDD-AAAAAAAAAA-N", "InChI=1S/C4H9NO/t2-/m0/s1", "6", "A", _stereo(st=1)),
-         _ent("DDDDDDDDDDDDDD-BBBBBBBBBB-O", "InChI=1S/C4H9NO/p+1/t2-/m1/s1", "7", "B", _stereo(st=1)),
-         "ambiguous_collision_14", "protonation_mismatch"),
-        (_ent("DDDDDDDDDDDDDD-AAAAAAAAAA-N", "InChI=1S/C4H9NO.ClH/t2-/m0/s1", "6", "A", _stereo(st=1), frags=2),
-         _ent("DDDDDDDDDDDDDD-BBBBBBBBBB-N", "InChI=1S/C4H9NO/t2-/m1/s1", "6", "B", _stereo(st=1), frags=1),
-         "ambiguous_collision_14", "multicomponent_14_collision"),
-        (_ent("DDDDDDDDDDDDDD-AAAAAAAAAA-N", "InChI=1S/C4H9NO/t2-/m0/s1", "6", "A", _stereo(st=1)),
-         _ent("DDDDDDDDDDDDDD-BBBBBBBBBB-N", "InChI=1S/C4H9NO/t2-/m0/s1/i1D", "6", "B", _stereo(st=1)),
-         "ambiguous_collision_14", "isotope_difference_14"),
-        (_ent("DDDDDDDDDDDDDD-AAAAAAAAAA-N", "InChI=1S/C5H10O2/t2-,3-/m0/s1", "7", "A", _stereo(st=2)),
-         _ent("DDDDDDDDDDDDDD-BBBBBBBBBB-N", "InChI=1S/C5H10O2/t2-/m0/s1", "7.5", "B", _stereo(st=1, ut=1)),
-         "ambiguous_collision_14", "partial_vs_specified_stereo"),
-        (_ent("DDDDDDDDDDDDDD-AAAAAAAAAA-N", "InChI=1S/C4H9NO/t2-/m0/s1", "6", "A", _stereo(st=1)),
-         _ent("DDDDDDDDDDDDDD-BBBBBBBBBB-N", "InChI=1S/C4H9NO/t2-/m1/s1", "8", "B", _stereo(st=1)),
-         "distinct_stereoisomer_14", "explicit_stereoisomers"),
-        (_ent("DDDDDDDDDDDDDD-AAAAAAAAAA-N", "InChI=1S/C4H6O6/t2-,3-/m0/s1", "6", "A", _stereo(st=2)),
-         _ent("DDDDDDDDDDDDDD-BBBBBBBBBB-N", "InChI=1S/C4H6O6/t2-,3+", "8", "B", _stereo(st=2)),
-         "distinct_stereoisomer_14", "explicit_stereoisomers"),
+        (
+            _ent(
+                "DDDDDDDDDDDDDD-AAAAAAAAAA-N",
+                "InChI=1S/C4H9NO/t2-/m0/s1",
+                "6",
+                "A",
+                _stereo(st=1),
+            ),
+            _ent(
+                "DDDDDDDDDDDDDD-BBBBBBBBBB-O",
+                "InChI=1S/C4H9NO/p+1/t2-/m1/s1",
+                "7",
+                "B",
+                _stereo(st=1),
+            ),
+            "ambiguous_collision_14",
+            "protonation_mismatch",
+        ),
+        (
+            _ent(
+                "DDDDDDDDDDDDDD-AAAAAAAAAA-N",
+                "InChI=1S/C4H9NO.ClH/t2-/m0/s1",
+                "6",
+                "A",
+                _stereo(st=1),
+                frags=2,
+            ),
+            _ent(
+                "DDDDDDDDDDDDDD-BBBBBBBBBB-N",
+                "InChI=1S/C4H9NO/t2-/m1/s1",
+                "6",
+                "B",
+                _stereo(st=1),
+                frags=1,
+            ),
+            "ambiguous_collision_14",
+            "multicomponent_14_collision",
+        ),
+        (
+            _ent(
+                "DDDDDDDDDDDDDD-AAAAAAAAAA-N",
+                "InChI=1S/C4H9NO/t2-/m0/s1",
+                "6",
+                "A",
+                _stereo(st=1),
+            ),
+            _ent(
+                "DDDDDDDDDDDDDD-BBBBBBBBBB-N",
+                "InChI=1S/C4H9NO/t2-/m0/s1/i1D",
+                "6",
+                "B",
+                _stereo(st=1),
+            ),
+            "ambiguous_collision_14",
+            "isotope_difference_14",
+        ),
+        (
+            _ent(
+                "DDDDDDDDDDDDDD-AAAAAAAAAA-N",
+                "InChI=1S/C5H10O2/t2-,3-/m0/s1",
+                "7",
+                "A",
+                _stereo(st=2),
+            ),
+            _ent(
+                "DDDDDDDDDDDDDD-BBBBBBBBBB-N",
+                "InChI=1S/C5H10O2/t2-/m0/s1",
+                "7.5",
+                "B",
+                _stereo(st=1, ut=1),
+            ),
+            "ambiguous_collision_14",
+            "partial_vs_specified_stereo",
+        ),
+        (
+            _ent(
+                "DDDDDDDDDDDDDD-AAAAAAAAAA-N",
+                "InChI=1S/C4H9NO/t2-/m0/s1",
+                "6",
+                "A",
+                _stereo(st=1),
+            ),
+            _ent(
+                "DDDDDDDDDDDDDD-BBBBBBBBBB-N",
+                "InChI=1S/C4H9NO/t2-/m1/s1",
+                "8",
+                "B",
+                _stereo(st=1),
+            ),
+            "distinct_stereoisomer_14",
+            "explicit_stereoisomers",
+        ),
+        (
+            _ent(
+                "DDDDDDDDDDDDDD-AAAAAAAAAA-N",
+                "InChI=1S/C4H6O6/t2-,3-/m0/s1",
+                "6",
+                "A",
+                _stereo(st=2),
+            ),
+            _ent(
+                "DDDDDDDDDDDDDD-BBBBBBBBBB-N",
+                "InChI=1S/C4H6O6/t2-,3+",
+                "8",
+                "B",
+                _stereo(st=2),
+            ),
+            "distinct_stereoisomer_14",
+            "explicit_stereoisomers",
+        ),
     ],
 )
 def test_classify_14_group_precedence(
-    ent_a: Entity27Summary, ent_b: Entity27Summary, expected_class: str, expected_reason: str
+    ent_a: Entity27Summary,
+    ent_b: Entity27Summary,
+    expected_class: str,
+    expected_reason: str,
 ) -> None:
     res = classify_14_group_entities([ent_a, ent_b])
     assert res["group_class"] == expected_class
     assert res["reason"] == expected_reason
-    assert classify_stereoisomer_pair(
+    geom_pair = classify_stereoisomer_pair(
         parse_standard_inchi_layers("InChI=1S/C4H8/b2-1+"),
         parse_standard_inchi_layers("InChI=1S/C4H8/b2-1-"),
-    ) == "diastereomer_or_geometric_pair"
+    )
+    assert geom_pair == "diastereomer_or_geometric_pair"
 
 
 def test_cross_split_overlap_reuses_14_classifier() -> None:
     tr = [
-        _ent("EXACTKEYAAAAAA-BBBBBBBBBB-N", "InChI=1S/C3H7NO2/t2-/m0/s1", "12.0", "TR_EX", _stereo(st=1)),
-        _ent("SHAREDCHIRALAA-RRRRRRRRRR-N", "InChI=1S/C4H9NO2/t2-/m0/s1", "10.0", "TR_R", _stereo(st=1)),
+        _ent(
+            "EXACTKEYAAAAAA-BBBBBBBBBB-N",
+            "InChI=1S/C3H7NO2/t2-/m0/s1",
+            "12.0",
+            "TR_EX",
+            _stereo(st=1),
+        ),
+        _ent(
+            "SHAREDCHIRALAA-RRRRRRRRRR-N",
+            "InChI=1S/C4H9NO2/t2-/m0/s1",
+            "10.0",
+            "TR_R",
+            _stereo(st=1),
+        ),
     ]
     te = [
-        _ent("EXACTKEYAAAAAA-BBBBBBBBBB-N", "InChI=1S/C3H7NO2/t2-/m0/s1", "< 4.5", "TE_EX", _stereo(st=1)),
-        _ent("SHAREDCHIRALAA-SSSSSSSSSS-N", "InChI=1S/C4H9NO2/t2-/m1/s1", "40.0", "TE_S", _stereo(st=1)),
-        _ent("SHAREDCHIRALAA-UHFFFAOYSA-N", "InChI=1S/C4H9NO2", "25.0", "TE_U", _stereo(ut=1)),
+        _ent(
+            "EXACTKEYAAAAAA-BBBBBBBBBB-N",
+            "InChI=1S/C3H7NO2/t2-/m0/s1",
+            "< 4.5",
+            "TE_EX",
+            _stereo(st=1),
+        ),
+        _ent(
+            "SHAREDCHIRALAA-SSSSSSSSSS-N",
+            "InChI=1S/C4H9NO2/t2-/m1/s1",
+            "40.0",
+            "TE_S",
+            _stereo(st=1),
+        ),
+        _ent(
+            "SHAREDCHIRALAA-UHFFFAOYSA-N",
+            "InChI=1S/C4H9NO2",
+            "25.0",
+            "TE_U",
+            _stereo(ut=1),
+        ),
     ]
     ov = audit_cross_split_overlap(tr, te)
-    assert (ov["shared_14_skeleton_count"], ov["exact_27_overlap_count"], ov["ambiguous_14_overlap_pair_count"], ov["distinct_stereoisomer_14_overlap_pair_count"]) == (2, 1, 1, 1)
+    counts = (
+        ov["shared_14_skeleton_count"],
+        ov["exact_27_overlap_count"],
+        ov["ambiguous_14_overlap_pair_count"],
+        ov["distinct_stereoisomer_14_overlap_pair_count"],
+    )
+    assert counts == (2, 1, 1, 1)
     assert ov["exact_27_overlaps"][0]["abs_target_diff"] is None
     assert ov["distinct_stereoisomer_14_overlaps"][0]["pair_type"] == "enantiomer_pair"
     assert ov["ambiguous_14_overlaps"][0]["reason"] == "chiral_vs_unspecified_stereo"
@@ -201,7 +423,10 @@ def test_t5_censoring_regime_shift_and_full_pool_thresholds() -> None:
         {"Molecule Name": "E-0022001", "HLM CLint": "< 4.5"},
         {"Molecule Name": "E-0022002", "HLM CLint": "> 252.5"},
     ]
-    tr_recs = [_rec(0, "E-0001001", "20.0", ik27="AAAAAAAAAAAAAA-UHFFFAOYSA-N"), _rec(1, "E-0001002", "0.0", ik27="BBBBBBBBBBBBBB-UHFFFAOYSA-N")]
+    tr_recs = [
+        _rec(0, "E-0001001", "20.0", ik27="AAAAAAAAAAAAAA-UHFFFAOYSA-N"),
+        _rec(1, "E-0001002", "0.0", ik27="BBBBBBBBBBBBBB-UHFFFAOYSA-N"),
+    ]
     te_full = [
         _rec(0, "E-0021000", "4.8", ik27="CCCCCCCCCCCCCC-UHFFFAOYSA-N"),
         _rec(1, "E-0021001", "0.0", ik27="DDDDDDDDDDDDDD-UHFFFAOYSA-N"),
@@ -211,36 +436,91 @@ def test_t5_censoring_regime_shift_and_full_pool_thresholds() -> None:
     ]
     te_782 = [r for r in te_full if not r.measurement.is_censored]
 
-    res = audit_t5_censoring_and_thresholds(tr_rows, te_rows, rw_rows, train_records=tr_recs, test_full_records=te_full, test_ml_ready_records=te_782, candidate_thresholds=(4.5, 5.0))
+    res = audit_t5_censoring_and_thresholds(
+        tr_rows,
+        te_rows,
+        rw_rows,
+        train_records=tr_recs,
+        test_full_records=te_full,
+        test_ml_ready_records=te_782,
+        candidate_thresholds=(4.5, 5.0),
+    )
     assert res["censoring_matrix"]["test_csv|missing"] == {"< 4.5": 1, "> 252.5": 1}
     assert res["test_zero_records"][0]["raw_value_category"] == "zero_numeric"
     thr_45 = res["distributions"]["test_full_1010"]["candidate_thresholds"][0]
-    assert (thr_45["hit_count"], thr_45["non_hit_count"], thr_45["undecidable_count"], thr_45["total_count"]) == (2, 3, 0, 5)
+    assert (
+        thr_45["hit_count"],
+        thr_45["non_hit_count"],
+        thr_45["undecidable_count"],
+        thr_45["total_count"],
+    ) == (2, 3, 0, 5)
 
     reg = audit_t5_regime_shift(te_782, te_full, cutoff_id="E-0021088", thresholds=(4.5, 5.0))
     assert reg["test_ml_ready_782"]["thresholds"][1]["post_hits"] == 0
     assert reg["test_full_1010"]["thresholds"][0]["post_hits"] == 1
 
     with pytest.raises(ValueError, match="Duplicate identifier"):
-        audit_t5_censoring_and_thresholds(tr_rows, te_rows, [*rw_rows, rw_rows[0]], train_records=tr_recs, test_full_records=te_full, test_ml_ready_records=te_782)
+        audit_t5_censoring_and_thresholds(
+            tr_rows,
+            te_rows,
+            [*rw_rows, rw_rows[0]],
+            train_records=tr_recs,
+            test_full_records=te_full,
+            test_ml_ready_records=te_782,
+        )
 
 
 def test_racemate_triplets_and_floor_pileup() -> None:
-    grp = classify_14_group_entities([
-        _ent("TTTTTTTTTTTTTT-AAAAAAAAAA-N", "InChI=1S/C4H9NO/t2-/m0/s1", "8.6", "R", _stereo(st=1)),
-        _ent("TTTTTTTTTTTTTT-BBBBBBBBBB-N", "InChI=1S/C4H9NO/t2-/m1/s1", "5.8", "S", _stereo(st=1)),
-        _ent("TTTTTTTTTTTTTT-UHFFFAOYSA-N", "InChI=1S/C4H9NO", "8.1", "RAC", _stereo(ut=1)),
-    ])
+    grp = classify_14_group_entities(
+        [
+            _ent(
+                "TTTTTTTTTTTTTT-AAAAAAAAAA-N",
+                "InChI=1S/C4H9NO/t2-/m0/s1",
+                "8.6",
+                "R",
+                _stereo(st=1),
+            ),
+            _ent(
+                "TTTTTTTTTTTTTT-BBBBBBBBBB-N",
+                "InChI=1S/C4H9NO/t2-/m1/s1",
+                "5.8",
+                "S",
+                _stereo(st=1),
+            ),
+            _ent(
+                "TTTTTTTTTTTTTT-UHFFFAOYSA-N",
+                "InChI=1S/C4H9NO",
+                "8.1",
+                "RAC",
+                _stereo(ut=1),
+            ),
+        ]
+    )
     trip = summarize_racemate_triplets([grp], margin=0.15)
-    assert (trip["triplet_count"], trip["in_interval_count"], trip["strictly_between_count"]) == (1, 1, 1)
+    assert (
+        trip["triplet_count"],
+        trip["in_interval_count"],
+        trip["strictly_between_count"],
+    ) == (1, 1, 1)
 
-    pile = audit_target_pileup([_rec(0, "C0", "4.0", series="P"), _rec(1, "C1", "4.000000000000001", series="P"), _rec(2, "C2", "4.1549", series="A")])
-    assert (pile["near_target_count"], pile["exact_target_count"], pile["float_offset_count"]) == (2, 1, 1)
+    pile = audit_target_pileup(
+        [
+            _rec(0, "C0", "4.0", series="P"),
+            _rec(1, "C1", "4.000000000000001", series="P"),
+            _rec(2, "C2", "4.1549", series="A"),
+        ]
+    )
+    assert (
+        pile["near_target_count"],
+        pile["exact_target_count"],
+        pile["float_offset_count"],
+    ) == (2, 1, 1)
     assert pile["by_series"][0]["series_id"] == "P"
 
 
 def test_run_stage1_audit_cli_end_to_end(tmp_path: Path) -> None:
-    spec = importlib.util.spec_from_file_location("run_stage1_audit", get_repo_root() / "scripts" / "run_stage1_audit.py")
+    script_path = get_repo_root() / "scripts" / "run_stage1_audit.py"
+    spec = importlib.util.spec_from_file_location("run_stage1_audit", script_path)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -248,19 +528,54 @@ def test_run_stage1_audit_cli_end_to_end(tmp_path: Path) -> None:
     raw = tmp_path / "AssayLoop_Data" / "raw"
     for d in ("t1_mmp8", "t2_fxa", "t5_openadmet_hlm"):
         (raw / d).mkdir(parents=True)
-    (raw / "t1_mmp8" / "data.csv").write_text("DATE,CPD_ID,SERIES_ID,SMILES,pIC50\n2001-01-01,C0,S1,CCO,4.000000000000001\n", encoding="utf-8")
-    (raw / "t2_fxa" / "data.csv").write_text("DATE,CPD_ID,SERIES_ID,SMILES,pKi\n2002-01-01,F0,A1,CCC,4.0\n", encoding="utf-8")
-    (raw / "t5_openadmet_hlm" / "expansion_data_train.csv").write_text("Molecule Name,SMILES,HLM CLint\nE-0001001,CCO,15.0\n", encoding="utf-8")
-    (raw / "t5_openadmet_hlm" / "expansion_data_test.csv").write_text("Molecule Name,SMILES,HLM CLint\nE-0021000,CCC,0.0\nE-0022000,CCCC,\n", encoding="utf-8")
-    (raw / "t5_openadmet_hlm" / "expansion_data_raw.csv").write_text("Molecule Name,SMILES,HLM CLint\nE-0001001,CCO,15\nE-0021000,CCC,0\nE-0022000,CCCC,< 4.5\n", encoding="utf-8")
+    (raw / "t1_mmp8" / "data.csv").write_text(
+        "DATE,CPD_ID,SERIES_ID,SMILES,pIC50\n"
+        "2001-01-01,C0,S1,CCO,4.000000000000001\n",
+        encoding="utf-8",
+    )
+    (raw / "t2_fxa" / "data.csv").write_text(
+        "DATE,CPD_ID,SERIES_ID,SMILES,pKi\n2002-01-01,F0,A1,CCC,4.0\n",
+        encoding="utf-8",
+    )
+    (raw / "t5_openadmet_hlm" / "expansion_data_train.csv").write_text(
+        "Molecule Name,SMILES,HLM CLint\nE-0001001,CCO,15.0\n",
+        encoding="utf-8",
+    )
+    (raw / "t5_openadmet_hlm" / "expansion_data_test.csv").write_text(
+        "Molecule Name,SMILES,HLM CLint\nE-0021000,CCC,0.0\nE-0022000,CCCC,\n",
+        encoding="utf-8",
+    )
+    (raw / "t5_openadmet_hlm" / "expansion_data_raw.csv").write_text(
+        "Molecule Name,SMILES,HLM CLint\n"
+        "E-0001001,CCO,15\n"
+        "E-0021000,CCC,0\n"
+        "E-0022000,CCCC,< 4.5\n",
+        encoding="utf-8",
+    )
 
     cfg = tmp_path / "tasks.yaml"
     cfg.write_text(
         "protocol: {rounds: 5, batch_size: 8, total_budget: 40}\n"
         "tasks:\n"
-        "  t1_mmp8: {raw_files: {main: t1_mmp8/data.csv}, columns: {id: CPD_ID, smiles: SMILES, target: pIC50, date: DATE, official_series: SERIES_ID}, optimization: {provisional_hit_threshold: 8.5, threshold_operator: '>='}, expected_raw_rows: 1}\n"
-        "  t2_fxa: {raw_files: {main: t2_fxa/data.csv}, columns: {id: CPD_ID, smiles: SMILES, target: pKi, date: DATE, official_series: SERIES_ID}, optimization: {provisional_hit_threshold: 8.5, threshold_operator: '>='}, expected_raw_rows: 1}\n"
-        "  t5_openadmet_hlm: {raw_files: {train: t5_openadmet_hlm/expansion_data_train.csv, test: t5_openadmet_hlm/expansion_data_test.csv, raw_with_modifiers: t5_openadmet_hlm/expansion_data_raw.csv}, columns: {id: 'Molecule Name', smiles: SMILES, target: 'HLM CLint'}, expected_non_null_rows: {train: 1, test: 1}}\n",
+        "  t1_mmp8:\n"
+        "    raw_files: {main: t1_mmp8/data.csv}\n"
+        "    columns: {id: CPD_ID, smiles: SMILES, target: pIC50, date: DATE, "
+        "official_series: SERIES_ID}\n"
+        "    optimization: {provisional_hit_threshold: 8.5, threshold_operator: '>='}\n"
+        "    expected_raw_rows: 1\n"
+        "  t2_fxa:\n"
+        "    raw_files: {main: t2_fxa/data.csv}\n"
+        "    columns: {id: CPD_ID, smiles: SMILES, target: pKi, date: DATE, "
+        "official_series: SERIES_ID}\n"
+        "    optimization: {provisional_hit_threshold: 8.5, threshold_operator: '>='}\n"
+        "    expected_raw_rows: 1\n"
+        "  t5_openadmet_hlm:\n"
+        "    raw_files:\n"
+        "      train: t5_openadmet_hlm/expansion_data_train.csv\n"
+        "      test: t5_openadmet_hlm/expansion_data_test.csv\n"
+        "      raw_with_modifiers: t5_openadmet_hlm/expansion_data_raw.csv\n"
+        "    columns: {id: 'Molecule Name', smiles: SMILES, target: 'HLM CLint'}\n"
+        "    expected_non_null_rows: {train: 1, test: 1}\n",
         encoding="utf-8",
     )
 
@@ -273,9 +588,29 @@ def test_run_stage1_audit_cli_end_to_end(tmp_path: Path) -> None:
     def fake_std(smi: str | None) -> StandardizedMol:
         ik27, inchi = keys[str(smi)]
         ik14, b2, b3 = parse_inchikey_blocks(ik27)
-        return StandardizedMol("valid_organic", None, smi, ik27, ik14, b2, b3, inchi, _stereo(), False, 1, 1, False, True)
+        return StandardizedMol(
+            "valid_organic",
+            None,
+            smi,
+            ik27,
+            ik14,
+            b2,
+            b3,
+            inchi,
+            _stereo(),
+            False,
+            1,
+            1,
+            False,
+            True,
+        )
 
-    out = mod.run_stage1_audit(data_root=tmp_path / "AssayLoop_Data", verify_manifest=False, standardizer_fn=fake_std, tasks_config_path=cfg)
+    out = mod.run_stage1_audit(
+        data_root=tmp_path / "AssayLoop_Data",
+        verify_manifest=False,
+        standardizer_fn=fake_std,
+        tasks_config_path=cfg,
+    )
     data = json.loads(out["json_path"].read_text(encoding="utf-8"))
     assert data["splits"]["t5_test_ml_ready"]["layer1_records"]["total_records"] == 1
     assert data["splits"]["t5_test_full"]["layer1_records"]["total_records"] == 2
@@ -289,18 +624,31 @@ def test_chembl_standardizer_organic_rules_and_isotope_flag() -> None:
     pytest.importorskip("chembl_structure_pipeline")
     ibu = standardize_smiles_chembl("CC(C)Cc1ccc(C(C)C(=O)O)cc1")
     ibu_na = standardize_smiles_chembl("CC(C)Cc1ccc(C(C)C(=O)[O-])cc1.[Na+].O")
-    ibu_ca = standardize_smiles_chembl("CC(C)Cc1ccc(C(C)C(=O)[O-])cc1.CC(C)Cc1ccc(C(C)C(=O)[O-])cc1.[Ca+2]")
+    ibu_ca = standardize_smiles_chembl(
+        "CC(C)Cc1ccc(C(C)C(=O)[O-])cc1.CC(C)Cc1ccc(C(C)C(=O)[O-])cc1.[Ca+2]"
+    )
     assert ibu_na.inchikey_27 == ibu.inchikey_27 and ibu_na.had_salt_or_solvent_stripped
     assert ibu_ca.inchikey_27 == ibu.inchikey_27
     # All-salt entry keeps both components per Bento et al. (2020).
     assert standardize_smiles_chembl("O=C([O-])c1ccccc1.[Na+].O").is_mixture is True
-    assert standardize_smiles_chembl("CCN.Cl").inchikey_27 == standardize_smiles_chembl("CCN").inchikey_27
+    assert (
+        standardize_smiles_chembl("CCN.Cl").inchikey_27
+        == standardize_smiles_chembl("CCN").inchikey_27
+    )
     deut = standardize_smiles_chembl("[2H]C([2H])([2H])O")
-    assert deut.inchikey_27 == standardize_smiles_chembl("CO").inchikey_27 and deut.had_isotope_stripped is True
-    assert standardize_smiles_chembl("[13CH3]O").inchikey_27 == standardize_smiles_chembl("CO").inchikey_27
+    assert deut.inchikey_27 == standardize_smiles_chembl("CO").inchikey_27
+    assert deut.had_isotope_stripped is True
+    assert (
+        standardize_smiles_chembl("[13CH3]O").inchikey_27
+        == standardize_smiles_chembl("CO").inchikey_27
+    )
     quat = standardize_smiles_chembl("C[N+](C)(C)C.[Cl-]")
-    assert quat.formal_charge == 1 and quat.has_permanent_charge and quat.had_salt_or_solvent_stripped
-    assert standardize_smiles_chembl("c1ccccc1N(=O)=O").inchikey_27 == standardize_smiles_chembl("c1ccccc1[N+](=O)[O-]").inchikey_27
+    assert quat.formal_charge == 1 and quat.has_permanent_charge
+    assert quat.had_salt_or_solvent_stripped
+    assert (
+        standardize_smiles_chembl("c1ccccc1N(=O)=O").inchikey_27
+        == standardize_smiles_chembl("c1ccccc1[N+](=O)[O-]").inchikey_27
+    )
     # Isotopic platinum complex stays excluded with had_isotope_stripped=False.
     iso_pt = standardize_smiles_chembl("[195Pt](Cl)(Cl)(N)N")
     assert iso_pt.record_outcome == "chembl_excluded" and iso_pt.had_isotope_stripped is False
@@ -314,17 +662,45 @@ def test_chembl_standardizer_chirality_and_stereo_pairs() -> None:
     ala_u = standardize_smiles_chembl("CC(N)C(=O)O")
     assert ala_l.inchikey_14 == ala_d.inchikey_14 == ala_u.inchikey_14
     assert ala_l.inchikey_27 != ala_d.inchikey_27
-    el = _ent(ala_l.inchikey_27, ala_l.standard_inchi, "8", "L", ala_l.stereo_profile)  # type: ignore[arg-type]
-    ed = _ent(ala_d.inchikey_27, ala_d.standard_inchi, "6", "D", ala_d.stereo_profile)  # type: ignore[arg-type]
-    eu = _ent(ala_u.inchikey_27, ala_u.standard_inchi, "7", "U", ala_u.stereo_profile)  # type: ignore[arg-type]
+    el = _ent(
+        ala_l.inchikey_27,  # type: ignore[arg-type]
+        ala_l.standard_inchi,  # type: ignore[arg-type]
+        "8",
+        "L",
+        ala_l.stereo_profile,  # type: ignore[arg-type]
+    )
+    ed = _ent(
+        ala_d.inchikey_27,  # type: ignore[arg-type]
+        ala_d.standard_inchi,  # type: ignore[arg-type]
+        "6",
+        "D",
+        ala_d.stereo_profile,  # type: ignore[arg-type]
+    )
+    eu = _ent(
+        ala_u.inchikey_27,  # type: ignore[arg-type]
+        ala_u.standard_inchi,  # type: ignore[arg-type]
+        "7",
+        "U",
+        ala_u.stereo_profile,  # type: ignore[arg-type]
+    )
     assert classify_14_group_entities([el, ed])["pair_details"][0]["pair_type"] == "enantiomer_pair"
     assert classify_14_group_entities([el, eu])["reason"] == "chiral_vs_unspecified_stereo"
     b_rr = standardize_smiles_chembl("C[C@H](O)[C@@H](O)C")
     b_ss = standardize_smiles_chembl("C[C@@H](O)[C@H](O)C")
     b_meso = standardize_smiles_chembl("C[C@H](O)[C@H](O)C")
-    assert classify_stereoisomer_pair(parse_standard_inchi_layers(b_rr.standard_inchi), parse_standard_inchi_layers(b_ss.standard_inchi)) == "enantiomer_pair"  # type: ignore[arg-type]
-    assert classify_stereoisomer_pair(parse_standard_inchi_layers(b_rr.standard_inchi), parse_standard_inchi_layers(b_meso.standard_inchi)) == "diastereomer_or_geometric_pair"  # type: ignore[arg-type]
-    assert standardize_smiles_chembl("O=C1CC[C@H](N2C(=O)c3ccccc3C2=O)C(=O)N1").inchikey_27 != standardize_smiles_chembl("O=C1CC[C@@H](N2C(=O)c3ccccc3C2=O)C(=O)N1").inchikey_27
+    rr_ss = classify_stereoisomer_pair(
+        parse_standard_inchi_layers(b_rr.standard_inchi),  # type: ignore[arg-type]
+        parse_standard_inchi_layers(b_ss.standard_inchi),  # type: ignore[arg-type]
+    )
+    rr_meso = classify_stereoisomer_pair(
+        parse_standard_inchi_layers(b_rr.standard_inchi),  # type: ignore[arg-type]
+        parse_standard_inchi_layers(b_meso.standard_inchi),  # type: ignore[arg-type]
+    )
+    assert rr_ss == "enantiomer_pair"
+    assert rr_meso == "diastereomer_or_geometric_pair"
+    thal_r = standardize_smiles_chembl("O=C1CC[C@H](N2C(=O)c3ccccc3C2=O)C(=O)N1")
+    thal_s = standardize_smiles_chembl("O=C1CC[C@@H](N2C(=O)c3ccccc3C2=O)C(=O)N1")
+    assert thal_r.inchikey_27 != thal_s.inchikey_27
 
 
 def test_chembl_standardizer_invalid_excluded_and_mixture() -> None:
@@ -334,5 +710,8 @@ def test_chembl_standardizer_invalid_excluded_and_mixture() -> None:
     assert standardize_smiles_chembl("   ").record_outcome == "invalid_smiles"
     assert standardize_smiles_chembl("N.N.[Cl-].[Cl-].[Pt+2]").record_outcome == "chembl_excluded"
     assert standardize_smiles_chembl("[Pt](Cl)(Cl)(N)N").record_outcome == "chembl_excluded"
-    mix = standardize_smiles_chembl("COc1cc(Cc2cnc(N)nc2N)cc(OC)c1OC.Cc1cc(NS(=O)(=O)c2ccc(N)cc2)no1")
-    assert mix.record_outcome == "valid_organic" and mix.is_mixture and mix.num_parent_fragments == 2
+    mix = standardize_smiles_chembl(
+        "COc1cc(Cc2cnc(N)nc2N)cc(OC)c1OC.Cc1cc(NS(=O)(=O)c2ccc(N)cc2)no1"
+    )
+    assert mix.record_outcome == "valid_organic"
+    assert mix.is_mixture and mix.num_parent_fragments == 2

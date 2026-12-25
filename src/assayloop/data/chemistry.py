@@ -9,19 +9,30 @@ from typing import Any, Literal
 
 ACHIRAL_BLOCK2 = "UHFFFAOYSA"
 RecordOutcome = Literal["valid_organic", "chembl_excluded", "invalid_smiles"]
-StereoSpecStatus = Literal["achiral_none", "fully_specified", "partially_specified", "unspecified"]
+StereoSpecStatus = Literal[
+    "achiral_none",
+    "fully_specified",
+    "partially_specified",
+    "unspecified",
+]
 HitDecision = Literal["hit", "non_hit", "undecidable"]
 ThresholdOperator = Literal[">=", ">", "<=", "<"]
 
 _INCHI_FIELD_MAP = {
-    "c": "connectivity", "h": "hydrogens", "q": "charge", "p": "proton",
-    "b": "double_bond", "t": "tetrahedral", "m": "stereo_inversion",
-    "s": "stereo_type", "i": "isotope",
+    "c": "connectivity",
+    "h": "hydrogens",
+    "q": "charge",
+    "p": "proton",
+    "b": "double_bond",
+    "t": "tetrahedral",
+    "m": "stereo_inversion",
+    "s": "stereo_type",
+    "i": "isotope",
 }
 
 
 def to_plain_dict(obj: Any) -> dict[str, Any]:
-    """Convert a dataclass instance to a JSON-ready dictionary, including computed stereo fields."""
+    """Convert a dataclass instance to a JSON-ready dict, adding computed stereo fields."""
     data = dataclasses.asdict(obj)
     if isinstance(obj, StereoProfile):
         data.update(
@@ -66,7 +77,8 @@ class InChILayers:
 def parse_standard_inchi_layers(inchi: str) -> InChILayers:
     """Parse top-level layers from a Standard InChI beginning with 'InChI=1S/'."""
     if not isinstance(inchi, str) or not inchi.strip().startswith("InChI=1S/"):
-        raise ValueError(f"Expected Standard InChI starting with 'InChI=1S/', got '{str(inchi)[:32]}'.")
+        preview = str(inchi)[:32]
+        raise ValueError(f"Expected Standard InChI starting with 'InChI=1S/', got '{preview}'.")
     tokens = inchi.strip()[len("InChI=1S/") :].split("/")
     fields = {"formula": tokens[0]}
     for token in tokens[1:]:
@@ -91,14 +103,21 @@ class AssayMeasurement:
         """Return deterministic hit status, flagging undecidable censored bounds."""
         val = self.numeric_value
         if self.modifier == "=":
-            checks = {"<=": val <= threshold, "<": val < threshold, ">=": val >= threshold, ">": val > threshold}
+            checks = {
+                "<=": val <= threshold,
+                "<": val < threshold,
+                ">=": val >= threshold,
+                ">": val > threshold,
+            }
             if operator not in checks:
                 raise ValueError(f"Unsupported threshold operator '{operator}'.")
             return "hit" if checks[operator] else "non_hit"
         if self.modifier == "<" and operator in ("<=", "<", ">=", ">"):
-            return ("hit" if operator in ("<=", "<") else "non_hit") if val <= threshold else "undecidable"
+            outcome: HitDecision = "hit" if operator in ("<=", "<") else "non_hit"
+            return outcome if val <= threshold else "undecidable"
         if self.modifier == ">" and operator in ("<=", "<", ">=", ">"):
-            return ("non_hit" if operator in ("<=", "<") else "hit") if val >= threshold else "undecidable"
+            outcome = "non_hit" if operator in ("<=", "<") else "hit"
+            return outcome if val >= threshold else "undecidable"
         raise ValueError(f"Unsupported modifier '{self.modifier}' or operator '{operator}'.")
 
 
@@ -139,7 +158,11 @@ class StereoProfile:
 
     @property
     def unspecified_total(self) -> int:
-        return self.unspecified_tetrahedral + self.unspecified_double_bond + self.unspecified_other
+        return (
+            self.unspecified_tetrahedral
+            + self.unspecified_double_bond
+            + self.unspecified_other
+        )
 
     @property
     def all_potential_specified(self) -> bool:
@@ -187,7 +210,8 @@ class StandardizedMol:
 def _import_chemistry_libs() -> tuple[Any, Any, Any]:
     from chembl_structure_pipeline import standardizer
     from chembl_structure_pipeline.exclude_flag import exclude_flag as chembl_exclude_flag
-    from rdkit import Chem, RDLogger
+    from rdkit import Chem
+    from rdkit import RDLogger
 
     RDLogger.DisableLog("rdApp.*")
     return Chem, standardizer, chembl_exclude_flag
@@ -198,43 +222,65 @@ def _build_stereo_profile(mol: Any, chem_module: Any) -> StereoProfile:
     items = chem_module.FindPotentialStereo(mol)
     for item in items:
         offset = 0 if item.specified == chem_module.StereoSpecified.Specified else 1
-        base = 0 if item.type == chem_module.StereoType.Atom_Tetrahedral else (
-            2 if item.type == chem_module.StereoType.Bond_Double else 4
-        )
+        if item.type == chem_module.StereoType.Atom_Tetrahedral:
+            base = 0
+        elif item.type == chem_module.StereoType.Bond_Double:
+            base = 2
+        else:
+            base = 4
         counts[base + offset] += 1
     return StereoProfile(len(items), *counts)
 
 
 def _export_inchi_fields(mol: Any, chem_module: Any) -> dict[str, str]:
-    inchi, ik27 = chem_module.MolToInchi(mol), chem_module.MolToInchiKey(mol)
+    inchi = chem_module.MolToInchi(mol)
+    ik27 = chem_module.MolToInchiKey(mol)
     ik14, b2, b3 = parse_inchikey_blocks(ik27)
-    return {"standard_inchi": inchi, "inchikey_27": ik27, "inchikey_14": ik14, "inchikey_block2": b2, "inchikey_block3": b3}
+    return {
+        "standard_inchi": inchi,
+        "inchikey_27": ik27,
+        "inchikey_14": ik14,
+        "inchikey_block2": b2,
+        "inchikey_block3": b3,
+    }
 
 
 def _extract_mol_properties(
-    mol: Any, chem_module: Any, *, num_raw_fragments: int, had_raw_isotope: bool,
-    raw_formal_charge: int, strict_stereo: bool,
+    mol: Any,
+    chem_module: Any,
+    *,
+    num_raw_fragments: int,
+    had_raw_isotope: bool,
+    raw_formal_charge: int,
+    strict_stereo: bool,
 ) -> dict[str, Any]:
     """Extract canonical identifiers, stereochemistry, and native quality flags."""
     num_parent_frags = len(chem_module.GetMolFrags(mol))
     formal_charge = int(sum(atom.GetFormalCharge() for atom in mol.GetAtoms()))
     has_parent_isotope = any(atom.GetIsotope() != 0 for atom in mol.GetAtoms())
     props: dict[str, Any] = {
-        "num_raw_fragments": num_raw_fragments, "num_parent_fragments": num_parent_frags,
-        "is_mixture": num_parent_frags > 1, "is_organic": any(a.GetAtomicNum() == 6 for a in mol.GetAtoms()),
-        "num_radical_electrons": sum(a.GetNumRadicalElectrons() for a in mol.GetAtoms()),
-        "formal_charge": formal_charge, "has_permanent_charge": formal_charge != 0,
+        "num_raw_fragments": num_raw_fragments,
+        "num_parent_fragments": num_parent_frags,
+        "is_mixture": num_parent_frags > 1,
+        "is_organic": any(atom.GetAtomicNum() == 6 for atom in mol.GetAtoms()),
+        "num_radical_electrons": sum(atom.GetNumRadicalElectrons() for atom in mol.GetAtoms()),
+        "formal_charge": formal_charge,
+        "has_permanent_charge": formal_charge != 0,
         "had_salt_or_solvent_stripped": num_parent_frags < num_raw_fragments,
         "had_isotope_stripped": had_raw_isotope and not has_parent_isotope,
         "had_charge_change": formal_charge != raw_formal_charge,
     }
     if strict_stereo:
         props["stereo_profile"] = _build_stereo_profile(mol, chem_module)
-        props["standardized_smiles"] = chem_module.MolToSmiles(mol, isomericSmiles=True, canonical=True)
+        props["standardized_smiles"] = chem_module.MolToSmiles(
+            mol, isomericSmiles=True, canonical=True
+        )
         props.update(_export_inchi_fields(mol, chem_module))
         return props
     try:
-        props["standardized_smiles"] = chem_module.MolToSmiles(mol, isomericSmiles=True, canonical=True)
+        props["standardized_smiles"] = chem_module.MolToSmiles(
+            mol, isomericSmiles=True, canonical=True
+        )
     except Exception:  # noqa: BLE001 — preserve excluded record when SMILES export fails
         props["standardized_smiles"] = None
     try:
@@ -246,7 +292,12 @@ def _extract_mol_properties(
 
 def _excluded_record(mol: Any, chem_module: Any, raw_meta: dict[str, Any]) -> StandardizedMol:
     props = _extract_mol_properties(mol, chem_module, strict_stereo=False, **raw_meta)
-    return StandardizedMol(record_outcome="chembl_excluded", failure_reason="chembl_exclude_flag", excluded_by_chembl=True, **props)
+    return StandardizedMol(
+        record_outcome="chembl_excluded",
+        failure_reason="chembl_exclude_flag",
+        excluded_by_chembl=True,
+        **props,
+    )
 
 
 def standardize_smiles_chembl(raw_smiles: str | None) -> StandardizedMol:
@@ -260,23 +311,41 @@ def standardize_smiles_chembl(raw_smiles: str | None) -> StandardizedMol:
         return StandardizedMol(record_outcome="invalid_smiles", failure_reason="parse_failed")
     raw_meta = {
         "num_raw_fragments": len(chem_module.GetMolFrags(mol)),
-        "had_raw_isotope": any(a.GetIsotope() != 0 for a in mol.GetAtoms()),
-        "raw_formal_charge": sum(a.GetFormalCharge() for a in mol.GetAtoms()),
+        "had_raw_isotope": any(atom.GetIsotope() != 0 for atom in mol.GetAtoms()),
+        "raw_formal_charge": sum(atom.GetFormalCharge() for atom in mol.GetAtoms()),
     }
     if bool(chembl_exclude_flag(mol, includeRDKitSanitization=False)):
         return _excluded_record(mol, chem_module, raw_meta)
     try:
         std_mol = standardizer.standardize_mol(mol, check_exclusion=True, sanitize=True)
-        parent_mol, parent_excluded = standardizer.get_parent_mol(std_mol, neutralize=True, check_exclusion=True)
+        parent_mol, parent_excluded = standardizer.get_parent_mol(
+            std_mol, neutralize=True, check_exclusion=True
+        )
     except Exception as exc:  # noqa: BLE001
-        return StandardizedMol(record_outcome="invalid_smiles", failure_reason=f"standardization_error: {type(exc).__name__}: {exc}", num_raw_fragments=raw_meta["num_raw_fragments"])
+        return StandardizedMol(
+            record_outcome="invalid_smiles",
+            failure_reason=f"standardization_error: {type(exc).__name__}: {exc}",
+            num_raw_fragments=raw_meta["num_raw_fragments"],
+        )
     if parent_mol is None or parent_mol.GetNumAtoms() == 0:
-        return StandardizedMol(record_outcome="invalid_smiles", failure_reason="empty_parent_mol", excluded_by_chembl=bool(parent_excluded), num_raw_fragments=raw_meta["num_raw_fragments"])
+        return StandardizedMol(
+            record_outcome="invalid_smiles",
+            failure_reason="empty_parent_mol",
+            excluded_by_chembl=bool(parent_excluded),
+            num_raw_fragments=raw_meta["num_raw_fragments"],
+        )
     if bool(parent_excluded):
         return _excluded_record(parent_mol, chem_module, raw_meta)
     try:
         chem_module.SanitizeMol(parent_mol)
         chem_module.AssignStereochemistry(parent_mol, cleanIt=True, force=True)
-        return StandardizedMol(record_outcome="valid_organic", **_extract_mol_properties(parent_mol, chem_module, strict_stereo=True, **raw_meta))
+        props = _extract_mol_properties(
+            parent_mol, chem_module, strict_stereo=True, **raw_meta
+        )
+        return StandardizedMol(record_outcome="valid_organic", **props)
     except Exception as exc:  # noqa: BLE001
-        return StandardizedMol(record_outcome="invalid_smiles", failure_reason=f"sanitization_or_inchi_error: {type(exc).__name__}: {exc}", num_raw_fragments=raw_meta["num_raw_fragments"])
+        return StandardizedMol(
+            record_outcome="invalid_smiles",
+            failure_reason=f"sanitization_or_inchi_error: {type(exc).__name__}: {exc}",
+            num_raw_fragments=raw_meta["num_raw_fragments"],
+        )
