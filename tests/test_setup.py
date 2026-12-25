@@ -227,3 +227,31 @@ def test_colab_bootstrap_notebook_uses_safe_env_auth() -> None:
     assert "GIT_CONFIG_COUNT" in source
     assert "https://x-access-token:" not in source
     assert "sys.executable" in source
+
+
+def test_repository_hygiene_passes_and_catches_violations(tmp_path: Path) -> None:
+    hygiene = _load_script_module("check_repo_hygiene.py")
+    assert hygiene.check_repository(get_repo_root(), use_git_index=False) == []
+
+    # Verify fallback scan (without .git metadata, as on Colab) catches all violation classes.
+    bad_src = tmp_path / "src" / "bad.py"
+    bad_src.parent.mkdir(parents=True)
+    bad_src.write_text(
+        "import os, sys\n"
+        "def f(x: int) -> int: return x  # type: ignore\n"
+        'LABEL = "\u4e2d\u6587" + "' + ("a" * 95) + '"\n',
+        encoding="utf-8",
+    )
+    errs = hygiene.check_repository(tmp_path, use_git_index=False)
+    joined = "\n".join(errs)
+    expected_tags = (
+        "[english-only]",
+        "[no-type-ignore]",
+        "[line-length]",
+        "[pep8-def]",
+        "[pep8-import]",
+    )
+    for tag in expected_tags:
+        assert tag in joined
+
+
