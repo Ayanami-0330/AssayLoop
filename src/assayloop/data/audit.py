@@ -100,20 +100,24 @@ class Entity27Summary:
         return any(m.is_censored for m in self.measurements)
 
     @property
+    def is_all_exact(self) -> bool:
+        return all(m.is_exact for m in self.measurements)
+
+    @property
     def raw_readouts(self) -> tuple[str, ...]:
         return tuple(m.raw_text for m in self.measurements)
 
     @property
     def target_mean(self) -> float | None:
-        if self.has_censored:
-            return None
-        return float(statistics.fmean(m.numeric_value for m in self.measurements))
+        if self.is_all_exact:
+            return float(statistics.fmean(m.numeric_value for m in self.measurements))
+        return None
 
     @property
     def target_median(self) -> float | None:
-        if self.has_censored:
-            return None
-        return float(statistics.median(m.numeric_value for m in self.measurements))
+        if self.is_all_exact:
+            return float(statistics.median(m.numeric_value for m in self.measurements))
+        return None
 
     def to_dict(self) -> dict[str, Any]:
         data = {k: v for k, v in to_plain_dict(self).items() if k != "measurements"}
@@ -292,25 +296,24 @@ def _aggregate_entities_27(valid_records: Sequence[StandardizedRecord]) -> list[
     for ik27 in sorted(grouped):
         grp = sorted(grouped[ik27], key=lambda item: item.row_index)
         m = grp[0].mol
-        required = (
-            m.inchikey_14,
-            m.inchikey_block2,
-            m.inchikey_block3,
-            m.standardized_smiles,
-            m.standard_inchi,
-            m.stereo_profile,
-        )
-        if not all(required):
+        if (
+            m.inchikey_14 is None
+            or m.inchikey_block2 is None
+            or m.inchikey_block3 is None
+            or m.standardized_smiles is None
+            or m.standard_inchi is None
+            or m.stereo_profile is None
+        ):
             raise ValueError(f"Entity '{ik27}' lacks required InChIKey or structure metadata.")
         entities.append(
             Entity27Summary(
                 inchikey_27=ik27,
-                inchikey_14=m.inchikey_14,  # type: ignore[arg-type]
-                inchikey_block2=m.inchikey_block2,  # type: ignore[arg-type]
-                inchikey_block3=m.inchikey_block3,  # type: ignore[arg-type]
-                standardized_smiles=m.standardized_smiles,  # type: ignore[arg-type]
-                standard_inchi=m.standard_inchi,  # type: ignore[arg-type]
-                stereo_profile=m.stereo_profile,  # type: ignore[arg-type]
+                inchikey_14=m.inchikey_14,
+                inchikey_block2=m.inchikey_block2,
+                inchikey_block3=m.inchikey_block3,
+                standardized_smiles=m.standardized_smiles,
+                standard_inchi=m.standard_inchi,
+                stereo_profile=m.stereo_profile,
                 num_parent_fragments=m.num_parent_fragments,
                 is_mixture=any(rec.mol.is_mixture for rec in grp),
                 is_organic=all(rec.mol.is_organic for rec in grp),
@@ -336,14 +339,14 @@ def _build_dup_27_groups(
     for ent in entities:
         if ent.row_count < 2:
             continue
-        exact_vals = [m.numeric_value for m in ent.measurements if not m.is_censored]
-        has_exact_only = not ent.has_censored and bool(exact_vals)
+        exact_vals = [m.numeric_value for m in ent.measurements if m.is_exact]
+        has_exact_only = ent.is_all_exact and bool(exact_vals)
         t_min = min(exact_vals) if has_exact_only else None
         t_max = max(exact_vals) if has_exact_only else None
         t_range = (t_max - t_min) if (t_min is not None and t_max is not None) else None
         t_std = (
             float(statistics.stdev(exact_vals))
-            if (not ent.has_censored and len(exact_vals) >= 2)
+            if (ent.is_all_exact and len(exact_vals) >= 2)
             else None
         )
         discordant: bool | None = None

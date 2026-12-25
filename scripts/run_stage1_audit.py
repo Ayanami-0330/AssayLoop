@@ -223,7 +223,7 @@ def run_stage1_audit(
     )
     t5_tr_recs = curate_records(t5_tr_rows, standardizer_fn=standardizer_fn)
     t5_te_full_recs = curate_records(t5_te_full_rows, standardizer_fn=standardizer_fn)
-    t5_te_782_recs = [r for r in t5_te_full_recs if not r.measurement.is_censored]
+    t5_te_782_recs = [r for r in t5_te_full_recs if r.measurement.is_exact]
 
     t5_tr_rep, t5_tr_ent = audit_split_records(t5_tr_recs, split_name="t5_train")
     t5_782_rep, t5_782_ent = audit_split_records(t5_te_782_recs, split_name="t5_test_ml_ready")

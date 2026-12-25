@@ -29,6 +29,7 @@ from assayloop.data import (
     standardize_smiles_chembl,
     summarize_racemate_triplets,
 )
+from assayloop.data.chemistry import RecordOutcome
 
 
 def _stereo(st: int = 0, ut: int = 0, sdb: int = 0, udb: int = 0) -> StereoProfile:
@@ -71,7 +72,7 @@ def _rec(
     idx: int,
     rid: str,
     val: str,
-    outcome: str = "valid_organic",
+    outcome: RecordOutcome = "valid_organic",
     ik27: str | None = None,
     inchi: str = "InChI=1S/C4H9NO/t2-/m0/s1",
     stereo: StereoProfile | None = None,
@@ -81,7 +82,7 @@ def _rec(
     if ik27 is not None:
         ik14, b2, b3 = parse_inchikey_blocks(ik27)
     mol = StandardizedMol(
-        record_outcome=outcome,  # type: ignore[arg-type]
+        record_outcome=outcome,
         standardized_smiles=f"SMI_{rid}" if outcome == "valid_organic" else None,
         inchikey_27=ik27,
         inchikey_14=ik14,
@@ -434,7 +435,7 @@ def test_t5_censoring_regime_shift_and_full_pool_thresholds() -> None:
         _rec(3, "E-0022001", "< 4.5", ik27="FFFFFFFFFFFFFF-UHFFFAOYSA-N"),
         _rec(4, "E-0022002", "> 252.5", ik27="GGGGGGGGGGGGGG-UHFFFAOYSA-N"),
     ]
-    te_782 = [r for r in te_full if not r.measurement.is_censored]
+    te_782 = [r for r in te_full if r.measurement.is_exact]
 
     res = audit_t5_censoring_and_thresholds(
         tr_rows,
@@ -617,6 +618,8 @@ def test_run_stage1_audit_cli_end_to_end(tmp_path: Path) -> None:
     assert data["t5_cross_split_overlap"]["train_vs_test_full"]["exact_27_overlap_count"] == 0
     md = out["md_path"].read_text(encoding="utf-8")
     assert "先用大白话看结论" in md and "E-0021088" in md and "flowchart LR" in md
+    assert r"| 归属 \| 状态 |" in md
+    assert r"| `test_csv\|missing` |" in md
 
 
 def test_chembl_standardizer_organic_rules_and_isotope_flag() -> None:
@@ -662,39 +665,33 @@ def test_chembl_standardizer_chirality_and_stereo_pairs() -> None:
     ala_u = standardize_smiles_chembl("CC(N)C(=O)O")
     assert ala_l.inchikey_14 == ala_d.inchikey_14 == ala_u.inchikey_14
     assert ala_l.inchikey_27 != ala_d.inchikey_27
-    el = _ent(
-        ala_l.inchikey_27,  # type: ignore[arg-type]
-        ala_l.standard_inchi,  # type: ignore[arg-type]
-        "8",
-        "L",
-        ala_l.stereo_profile,  # type: ignore[arg-type]
-    )
-    ed = _ent(
-        ala_d.inchikey_27,  # type: ignore[arg-type]
-        ala_d.standard_inchi,  # type: ignore[arg-type]
-        "6",
-        "D",
-        ala_d.stereo_profile,  # type: ignore[arg-type]
-    )
-    eu = _ent(
-        ala_u.inchikey_27,  # type: ignore[arg-type]
-        ala_u.standard_inchi,  # type: ignore[arg-type]
-        "7",
-        "U",
-        ala_u.stereo_profile,  # type: ignore[arg-type]
-    )
+    assert ala_l.inchikey_27 is not None
+    assert ala_l.standard_inchi is not None
+    assert ala_l.stereo_profile is not None
+    assert ala_d.inchikey_27 is not None
+    assert ala_d.standard_inchi is not None
+    assert ala_d.stereo_profile is not None
+    assert ala_u.inchikey_27 is not None
+    assert ala_u.standard_inchi is not None
+    assert ala_u.stereo_profile is not None
+    el = _ent(ala_l.inchikey_27, ala_l.standard_inchi, "8", "L", ala_l.stereo_profile)
+    ed = _ent(ala_d.inchikey_27, ala_d.standard_inchi, "6", "D", ala_d.stereo_profile)
+    eu = _ent(ala_u.inchikey_27, ala_u.standard_inchi, "7", "U", ala_u.stereo_profile)
     assert classify_14_group_entities([el, ed])["pair_details"][0]["pair_type"] == "enantiomer_pair"
     assert classify_14_group_entities([el, eu])["reason"] == "chiral_vs_unspecified_stereo"
     b_rr = standardize_smiles_chembl("C[C@H](O)[C@@H](O)C")
     b_ss = standardize_smiles_chembl("C[C@@H](O)[C@H](O)C")
     b_meso = standardize_smiles_chembl("C[C@H](O)[C@H](O)C")
+    assert b_rr.standard_inchi is not None
+    assert b_ss.standard_inchi is not None
+    assert b_meso.standard_inchi is not None
     rr_ss = classify_stereoisomer_pair(
-        parse_standard_inchi_layers(b_rr.standard_inchi),  # type: ignore[arg-type]
-        parse_standard_inchi_layers(b_ss.standard_inchi),  # type: ignore[arg-type]
+        parse_standard_inchi_layers(b_rr.standard_inchi),
+        parse_standard_inchi_layers(b_ss.standard_inchi),
     )
     rr_meso = classify_stereoisomer_pair(
-        parse_standard_inchi_layers(b_rr.standard_inchi),  # type: ignore[arg-type]
-        parse_standard_inchi_layers(b_meso.standard_inchi),  # type: ignore[arg-type]
+        parse_standard_inchi_layers(b_rr.standard_inchi),
+        parse_standard_inchi_layers(b_meso.standard_inchi),
     )
     assert rr_ss == "enantiomer_pair"
     assert rr_meso == "diastereomer_or_geometric_pair"

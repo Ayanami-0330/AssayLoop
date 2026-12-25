@@ -104,7 +104,7 @@ def _summarize_pool(
     include_quantiles: bool,
 ) -> dict[str, Any]:
     exact_sorted = (
-        sorted(m.numeric_value for m in measurements if not m.is_censored)
+        sorted(m.numeric_value for m in measurements if m.is_exact)
         if include_quantiles
         else []
     )
@@ -167,27 +167,26 @@ def _trace_zero_records(
 ) -> list[dict[str, Any]]:
     traced: list[dict[str, Any]] = []
     for rec in recs:
-        if rec.measurement.is_censored or abs(rec.target_value) > zero_tol:
-            continue
-        raw_cat = (
-            _raw_hlm_category(raw_map[rec.record_id], zero_tol)
-            if rec.record_id in raw_map
-            else "absent_from_raw"
-        )
-        traced.append(
-            {
-                "record_id": rec.record_id,
-                "split_target_value": rec.target_value,
-                "raw_id_match_value": raw_map.get(rec.record_id),
-                "raw_value_category": raw_cat,
-                "inchikey_27": rec.inchikey_27,
-                "inchikey_14": rec.inchikey_14,
-                "inchikey_27_curated_matches": curated_by_27.get(rec.inchikey_27 or "", []),
-                "inchikey_14_curated_match_count": len(
-                    curated_by_14.get(rec.inchikey_14 or "", [])
-                ),
-            }
-        )
+        if rec.measurement.is_exact and abs(rec.target_value) <= zero_tol:
+            raw_cat = (
+                _raw_hlm_category(raw_map[rec.record_id], zero_tol)
+                if rec.record_id in raw_map
+                else "absent_from_raw"
+            )
+            traced.append(
+                {
+                    "record_id": rec.record_id,
+                    "split_target_value": rec.target_value,
+                    "raw_id_match_value": raw_map.get(rec.record_id),
+                    "raw_value_category": raw_cat,
+                    "inchikey_27": rec.inchikey_27,
+                    "inchikey_14": rec.inchikey_14,
+                    "inchikey_27_curated_matches": curated_by_27.get(rec.inchikey_27 or "", []),
+                    "inchikey_14_curated_match_count": len(
+                        curated_by_14.get(rec.inchikey_14 or "", [])
+                    ),
+                }
+            )
     return traced
 
 

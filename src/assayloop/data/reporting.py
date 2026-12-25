@@ -20,6 +20,10 @@ def _ratio(val: float | None, suffix: str = "x", digits: int = 2) -> str:
     return "n/a" if val is None else f"{val:.{digits}f}{suffix}"
 
 
+def _escape_md_cell(value: Any) -> str:
+    return str(value).replace("|", r"\|")
+
+
 def _render_md_table(
     headers: Sequence[str],
     rows: Sequence[Sequence[Any]],
@@ -28,10 +32,13 @@ def _render_md_table(
     align = list(alignments) if alignments else ["---"] * len(headers)
     sep_map = {"l": "---", "r": "---:", "c": ":---:", "---": "---"}
     lines = [
-        "| " + " | ".join(str(h) for h in headers) + " |",
+        "| " + " | ".join(_escape_md_cell(h) for h in headers) + " |",
         "|" + "|".join(sep_map.get(a, a) for a in align) + "|",
     ]
-    lines.extend("| " + " | ".join(str(cell) for cell in row) + " |" for row in rows)
+    lines.extend(
+        "| " + " | ".join(_escape_md_cell(cell) for cell in row) + " |"
+        for row in rows
+    )
     return lines
 
 
@@ -100,7 +107,7 @@ def _executive_overview(report: dict[str, Any]) -> list[str]:
             f"({reg_1010_45['pre_hits']}/{reg_1010_45['pre_total']})、"
             f"后期 **{_pct(reg_1010_45['post_rate'])}** "
             f"({reg_1010_45['post_hits']}/{reg_1010_45['post_total']})，"
-            "且零不确定边界样本。"
+            "且全部样本均有明确判定结果。"
         ),
         (
             f"- **T1 / T2 全池未指定手性比例惊人**："
@@ -332,15 +339,13 @@ def _render_t5_sections(
 
     lines.extend(["", "## 六、T5 二维截尾账本与三口径命中线矩阵", ""])
     cols = cens["censoring_matrix_columns"]
-    matrix_rows = []
-    for rk, cnts in cens["censoring_matrix"].items():
-        escaped_rk = rk.replace("|", r"\|")
-        matrix_rows.append(
-            [f"`{escaped_rk}`", *[cnts.get(c, 0) for c in cols], sum(cnts.values())]
-        )
+    matrix_rows = [
+        [f"`{rk}`", *[cnts.get(c, 0) for c in cols], sum(cnts.values())]
+        for rk, cnts in cens["censoring_matrix"].items()
+    ]
     lines.extend(
         _render_md_table(
-            [r"归属 \| 状态", *cols, "行合计"],
+            ["归属 | 状态", *cols, "行合计"],
             matrix_rows,
             ["l", *["r"] * (len(cols) + 1)],
         )

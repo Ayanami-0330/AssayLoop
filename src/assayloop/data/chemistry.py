@@ -99,6 +99,10 @@ class AssayMeasurement:
     def is_censored(self) -> bool:
         return self.modifier != "="
 
+    @property
+    def is_exact(self) -> bool:
+        return self.modifier == "="
+
     def evaluate_hit(self, threshold: float, operator: ThresholdOperator) -> HitDecision:
         """Return deterministic hit status, flagging undecidable censored bounds."""
         val = self.numeric_value
@@ -130,10 +134,14 @@ def parse_assay_measurement(raw_text: str) -> AssayMeasurement:
         raise ValueError("Measurement text must be non-empty.")
     modifier: Literal["=", "<", ">"] = "="
     num_text = cleaned
-    if cleaned[0] in ("<", ">"):
-        modifier = cleaned[0]  # type: ignore[assignment]
+    if cleaned.startswith("<"):
+        modifier = "<"
         num_text = cleaned[1:].strip()
-        cleaned = f"{modifier} {num_text}"
+        cleaned = f"< {num_text}"
+    elif cleaned.startswith(">"):
+        modifier = ">"
+        num_text = cleaned[1:].strip()
+        cleaned = f"> {num_text}"
     value = float(num_text)
     if not math.isfinite(value):
         raise ValueError(f"Measurement must be finite, got '{raw_text}'.")
