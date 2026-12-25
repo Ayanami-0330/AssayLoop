@@ -22,6 +22,12 @@ def _overview(report: dict[str, Any]) -> list[str]:
     p_struct = report["t5_clustering"]["structural"][primary_method]
     p_hits = report["t5_primary_hit_distribution"]
     ood_all = report["t5_ood_nn_shift"]["overall"]
+    t1_blind = report["t1_clustering"]["blind_selection"]
+    t1_b_m = t1_blind["selected_method"]
+    t1_b_cal = report["t1_clustering"]["calibration"][t1_b_m]
+    t2_blind = report["t2_clustering"]["blind_selection"]
+    t2_b_m = t2_blind["selected_method"]
+    t2_b_cal = report["t2_clustering"]["calibration"][t2_b_m]
     return [
         "# AssayLoop 阶段 1 后半步隔离落盘与后台化学分簇报告",
         "",
@@ -31,8 +37,9 @@ def _overview(report: dict[str, Any]) -> list[str]:
         (
             "我们按已拍板的口径完成了阶段 1 封板落盘：正式锁定三道试点题的规模与命中线，"
             "将考场可见的匿名候选池 `processed/` 与后台阅卷真值 `private_gt/` 物理隔开，"
-            "并在 Google Colab 纯 CPU 上跑完了 T1 / T2 官方家族标定、"
-            "T5 完整 1,010 池无标签化学分簇选型以及早晚期最近邻偏移体检。"
+            "并在 Google Colab 纯 CPU 上运行统一的零权重无标签分簇选型规则"
+            "（先过 4 条阶段 3 可检验性硬门槛，再直接按平均轮廓系数 Silhouette 择优），"
+            "同时在 T1 / T2 上独立验证该盲选规则与官方 `SERIES_ID` 的契合度。"
         ),
         "",
         "### ② 真实数据查出了什么",
@@ -45,13 +52,25 @@ def _overview(report: dict[str, Any]) -> list[str]:
             "T5 早期 3,759 条精确数值开发集仅留存于 `private_gt/` 且与测试集零重合。"
         ),
         (
-            f"- **T5 无标签主分组已选定为 `{primary_method}`**（选型模式："
+            f"- **T5 无标签主分组按轮廓系数选定为 `{primary_method}`**（选型模式："
             f"`{sel['selection_mode']}`，通过全部 4 条结构准入护栏的方案数："
-            f"**{sel['admissible_count']}**）：该方案共划出 **{p_struct['n_clusters']}** 个簇、"
+            f"**{sel['admissible_count']}**，Silhouette："
+            f"**{_fmt(sel['selected_silhouette'])}**）：该方案共划出 "
+            f"**{p_struct['n_clusters']}** 个簇、"
             f"最大簇占 **{_pct(p_struct['largest_cluster_fraction'])}**、"
             f"孤立点率 **{_pct(p_struct['singleton_fraction'])}**、"
             f"`size≥15` 覆盖率 **{_pct(p_struct['size_ge_15_coverage'])}**、"
             f"跨簇 `≥0.60` 泄漏率 **{_pct(p_struct['inter_leakage_rates']['0.60'])}**。"
+        ),
+        (
+            f"- **T1 / T2 盲选规则独立验证**：同一套无权重轮廓系数规则在 T1 选中 "
+            f"`{t1_b_m}`（Silhouette **{_fmt(t1_blind['selected_silhouette'])}**，"
+            f"对官方 `SERIES_ID` 的 ARI **{_fmt(t1_b_cal['ari'])}** / "
+            f"V-measure **{_fmt(t1_b_cal['v_measure'])}**）；在 T2 选中 "
+            f"`{t2_b_m}`（Silhouette **{_fmt(t2_blind['selected_silhouette'])}**，"
+            f"对官方 `SERIES_ID` 的 ARI **{_fmt(t2_b_cal['ari'])}** / "
+            f"V-measure **{_fmt(t2_b_cal['v_measure'])}**）。"
+            "T1 / T2 后台主分组继续直接使用官方 `SERIES_ID`。"
         ),
         (
             f"- **选定后的事后命中与 OOD 偏移体检**：在 `{primary_method}` 下，"
@@ -65,14 +84,14 @@ def _overview(report: dict[str, Any]) -> list[str]:
         "",
         "### ③ 为什么这套封板产物靠谱",
         "- 三题 3 套种子的匿名号顺序与原始时间行序均相互独立，官方家族在考场池内彻底打散；",
-        "- T5 主分簇选型接口完全隔离命中标签，并设置防巨无霸单簇塌缩护栏；",
+        "- 分簇选型仅接收单一数据集的纯结构摘要，零命中标签、零外部标定耦合、零启发式权重；",
         "- RDKit Butina（下三角）与 SciPy `linkage`（上三角 `squareform`）严格按规范传参。",
         "",
         "```mermaid",
         "flowchart LR",
         '    A["1. 锁定三题正式配置台账"] --> B["2. 校验原表并一次清洗"]',
         '    B --> C["3. 先洗牌后编发3套匿名池"]',
-        '    C --> D["4. 无标签分簇与OOD体检"]',
+        '    C --> D["4. 轮廓系数盲选与OOD体检"]',
         '    D --> E["5. 零泄题校验待拖入网盘"]',
         "```",
         "",
@@ -130,18 +149,25 @@ def _render_isolation_section(ver: dict[str, Any]) -> list[str]:
 
 def _render_calibration_section(
     title: str,
-    calibration: dict[str, dict[str, float]],
-    structural: dict[str, dict[str, Any]],
+    task_clustering: dict[str, Any],
 ) -> list[str]:
+    calibration = task_clustering["calibration"]
+    structural = task_clustering["structural"]
+    off_struct = task_clustering["official_structural"]
+    blind = task_clustering["blind_selection"]
+    blind_method = blind["selected_method"]
+    blind_top = blind["ranking"][0]
+    blind_cal = calibration[blind_method]
     ordered = sorted(
         calibration.items(),
         key=lambda item: -0.5 * (item[1]["ari"] + item[1]["v_measure"]),
     )
     rows = [
         [
-            method,
+            f"**{method}**" if method == blind_method else method,
             structural[method]["n_clusters"],
             _pct(structural[method]["singleton_fraction"]),
+            _fmt(structural[method]["silhouette_score"]),
             _fmt(metrics["ari"]),
             _fmt(metrics["nmi"]),
             _fmt(metrics["homogeneity"]),
@@ -150,12 +176,39 @@ def _render_calibration_section(
         ]
         for method, metrics in ordered
     ]
-    lines = [f"## {title}", ""]
+    lines = [
+        f"## {title}",
+        "",
+        (
+            f"- 官方 `SERIES_ID` 参考结构：簇数 **{off_struct['n_clusters']}**，"
+            f"Silhouette **{_fmt(off_struct['silhouette_score'])}**"
+            "（本题后台主分组继续直接使用官方 `SERIES_ID`）。"
+        ),
+        (
+            f"- 外部规则独立验证（仅按纯结构与轮廓系数盲选）：选中 **`{blind_method}`**"
+            f"（模式：`{blind['selection_mode']}`，"
+            f"护栏 `{blind_top['guardrails_passed']}/4`，"
+            f"Silhouette **{_fmt(blind['selected_silhouette'])}**，"
+            f"ARI **{_fmt(blind_cal['ari'])}**，"
+            f"V-measure **{_fmt(blind_cal['v_measure'])}**）。"
+        ),
+        "",
+    ]
     lines.extend(
         render_md_table(
-            ["方案", "簇数", "孤立点率", "ARI", "NMI", "Homog", "Compl", "V-measure"],
+            [
+                "方案",
+                "簇数",
+                "孤立点率",
+                "Silhouette",
+                "ARI",
+                "NMI",
+                "Homog",
+                "Compl",
+                "V-measure",
+            ],
             rows,
-            ["l", "r", "r", "r", "r", "r", "r", "r"],
+            ["l", "r", "r", "r", "r", "r", "r", "r", "r"],
         )
     )
     lines.append("")
@@ -180,15 +233,16 @@ def _render_t5_section(report: dict[str, Any]) -> list[str]:
                 _pct(st["inter_leakage_rates"]["0.60"]),
                 _pct(st["nn_inversion_rate"]),
                 f"{item['guardrails_passed']}/4",
-                _fmt(item["structural_score"]),
+                _fmt(item["silhouette_score"]),
             ]
         )
     lines = [
-        "## 三、T5 完整 1,010 池无标签分簇选型表",
+        "## 三、T5 完整 1,010 池无标签分簇选型表（护栏 + 平均轮廓系数）",
         "",
         (
             f"- 选定主分组：**`{sel['selected_method']}`**（模式：`{sel['selection_mode']}`，"
-            f"满分通过 4 条护栏方案数：{sel['admissible_count']}）。"
+            f"满分通过 4 条护栏方案数：{sel['admissible_count']}，"
+            f"Silhouette：**{_fmt(sel['selected_silhouette'])}**）。"
         ),
         "",
     ]
@@ -204,7 +258,7 @@ def _render_t5_section(report: dict[str, Any]) -> list[str]:
                 "跨簇≥0.60泄漏",
                 "近邻倒挂率",
                 "护栏",
-                "综合分",
+                "Silhouette",
             ],
             rows,
             ["l", "r", "r", "r", "r", "r", "r", "r", "c", "r"],
@@ -293,16 +347,14 @@ def render_stage1_clustering_markdown(report: dict[str, Any]) -> str:
     lines.extend(_render_isolation_section(report["isolation_verification"]))
     lines.extend(
         _render_calibration_section(
-            "二（A）、T1 官方 SERIES_ID 标定（MMP8）",
-            report["t1_clustering"]["calibration"],
-            report["t1_clustering"]["structural"],
+            "二（A）、T1 官方 SERIES_ID 标定与盲选独立验证（MMP8）",
+            report["t1_clustering"],
         )
     )
     lines.extend(
         _render_calibration_section(
-            "二（B）、T2 官方 SERIES_ID 标定（FXa）",
-            report["t2_clustering"]["calibration"],
-            report["t2_clustering"]["structural"],
+            "二（B）、T2 官方 SERIES_ID 标定与盲选独立验证（FXa）",
+            report["t2_clustering"],
         )
     )
     lines.extend(_render_t5_section(report))

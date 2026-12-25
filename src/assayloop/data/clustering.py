@@ -97,6 +97,58 @@ def compute_nmi_and_v_measure(
     }
 
 
+def compute_mean_silhouette(
+    labels: Sequence[str],
+    sim_matrix: Sequence[Sequence[float]],
+) -> float:
+    """Compute exact mean Silhouette score on symmetric clipped Tanimoto distances."""
+    n_items = len(labels)
+    if n_items != len(sim_matrix):
+        raise ValueError("labels length must match sim_matrix row count.")
+    for row in sim_matrix:
+        if len(row) != n_items:
+            raise ValueError("sim_matrix must be a square 2D matrix.")
+    if n_items < 2:
+        return -1.0
+
+    label_to_cid: dict[str, int] = {}
+    cids: list[int] = []
+    cluster_sizes: list[int] = []
+    for lbl in labels:
+        cid = label_to_cid.get(lbl)
+        if cid is None:
+            cid = len(cluster_sizes)
+            label_to_cid[lbl] = cid
+            cluster_sizes.append(0)
+        cids.append(cid)
+        cluster_sizes[cid] += 1
+
+    n_clusters = len(cluster_sizes)
+    if n_clusters < 2 or n_clusters >= n_items:
+        return -1.0
+
+    total_s = 0.0
+    for i in range(n_items):
+        ci = cids[i]
+        own_size = cluster_sizes[ci]
+        if own_size == 1:
+            continue
+        row_i = sim_matrix[i]
+        sums = [0.0] * n_clusters
+        for j in range(n_items):
+            if j == i:
+                continue
+            sym_sim = 0.5 * (float(row_i[j]) + float(sim_matrix[j][i]))
+            dist = min(1.0, max(0.0, 1.0 - sym_sim))
+            sums[cids[j]] += dist
+        a_i = sums[ci] / (own_size - 1)
+        b_i = min(sums[c] / cluster_sizes[c] for c in range(n_clusters) if c != ci)
+        denom = max(a_i, b_i)
+        if denom > 0.0:
+            total_s += (b_i - a_i) / denom
+    return total_s / n_items
+
+
 def summarize_structural_partition(
     labels: Sequence[str],
     sim_matrix: Sequence[Sequence[float]],
@@ -104,7 +156,7 @@ def summarize_structural_partition(
     leakage_thresholds: Sequence[float] = LEAKAGE_THRESHOLDS,
     min_series_size: int = 15,
 ) -> dict[str, Any]:
-    """Compute pure label-free structural quality, leakage, and NN-inversion diagnostics."""
+    """Compute pure label-free structural quality, Silhouette, leakage, and NN diagnostics."""
     n_items = len(labels)
     if n_items != len(sim_matrix):
         raise ValueError("labels length must match sim_matrix row count.")
@@ -157,6 +209,7 @@ def summarize_structural_partition(
     return {
         "n_items": n_items,
         "n_clusters": len(sizes),
+        "silhouette_score": compute_mean_silhouette(labels, sim_matrix),
         "largest_cluster_size": largest_size,
         "largest_cluster_fraction": largest_size / n_items if n_items else 0.0,
         "median_cluster_size": float(statistics.median(sizes)) if sizes else 0.0,
@@ -176,21 +229,15 @@ def summarize_structural_partition(
     }
 
 
-def select_primary_t5_clustering(
-    t5_structural_summaries: dict[str, dict[str, Any]],
-    t1_calibration: dict[str, dict[str, float]],
-    t2_calibration: dict[str, dict[str, float]],
+def select_primary_clustering(
+    structural_summaries: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
-    """Select T5 primary clustering using strictly label-free structure and T1/T2 calibration."""
-    if not t5_structural_summaries:
-        raise ValueError("t5_structural_summaries must be non-empty.")
+    """Select primary clustering by mean Silhouette under Stage-3 testability guardrails."""
+    if not structural_summaries:
+        raise ValueError("structural_summaries must be non-empty.")
     ranked: list[dict[str, Any]] = []
-    for method, summary in sorted(t5_structural_summaries.items()):
-        c1 = t1_calibration[method]
-        c2 = t2_calibration[method]
-        cal_t1 = 0.5 * (float(c1["ari"]) + float(c1["v_measure"]))
-        cal_t2 = 0.5 * (float(c2["ari"]) + float(c2["v_measure"]))
-        cal_score = 0.5 * (cal_t1 + cal_t2)
+    for method, summary in sorted(structural_summaries.items()):
+        silhouette = float(summary["silhouette_score"])
         size15_cov = float(summary["size_ge_15_coverage"])
         leak_060 = float(summary["inter_leakage_rates"]["0.60"])
         inversion = float(summary["nn_inversion_rate"])
@@ -205,21 +252,13 @@ def select_primary_t5_clustering(
         }
         passed_cnt = sum(1 for ok in checks.values() if ok)
         admissible = passed_cnt == len(checks)
-        score = (
-            0.30 * cal_score
-            + 0.25 * size15_cov
-            + 0.20 * (1.0 - leak_060)
-            + 0.15 * (1.0 - inversion)
-            + 0.10 * (1.0 - singleton_frac)
-        )
         ranked.append(
             {
                 "method": method,
                 "admissible": admissible,
                 "guardrails_passed": passed_cnt,
                 "guardrails": checks,
-                "cal_score": cal_score,
-                "structural_score": score,
+                "silhouette_score": silhouette,
                 "size_ge_15_cluster_count": size15_cnt,
                 "size_ge_15_coverage": size15_cov,
                 "largest_cluster_fraction": largest_frac,
@@ -232,15 +271,17 @@ def select_primary_t5_clustering(
         key=lambda row: (
             -int(row["admissible"]),
             -int(row["guardrails_passed"]),
-            -float(row["structural_score"]),
+            -float(row["silhouette_score"]),
             str(row["method"]),
         )
     )
     admissible_count = sum(1 for row in ranked if row["admissible"])
     return {
         "selected_method": str(ranked[0]["method"]),
+        "selected_silhouette": float(ranked[0]["silhouette_score"]),
         "admissible_count": admissible_count,
         "selection_mode": "admissible_best" if admissible_count > 0 else "guardrail_fallback",
+        "selection_criterion": "max_mean_silhouette_under_guardrails",
         "guardrail_thresholds": {
             "max_singleton_fraction": GUARDRAIL_MAX_SINGLETON_FRACTION,
             "min_size_ge_15_coverage": GUARDRAIL_MIN_SIZE15_COVERAGE,

@@ -28,7 +28,7 @@ from assayloop.data import (
     load_t5_task_rows,
     render_stage1_clustering_markdown,
     run_clustering_method_grid,
-    select_primary_t5_clustering,
+    select_primary_clustering,
     standardize_smiles_chembl,
     summarize_cluster_hit_distribution,
     summarize_similarity_quantiles,
@@ -260,7 +260,9 @@ def run_stage1_build(
         t5_ord, t5_keys, t5_csim, t5_methods, evaluate_against_official=False
     )
 
-    t5_selection = select_primary_t5_clustering(t5_struct, t1_cal, t2_cal)
+    t1_blind_selection = select_primary_clustering(t1_struct)
+    t2_blind_selection = select_primary_clustering(t2_struct)
+    t5_selection = select_primary_clustering(t5_struct)
     t5_primary_method = t5_selection["selected_method"]
     t5_primary_map = t5_methods[t5_primary_method]
 
@@ -356,6 +358,7 @@ def run_stage1_build(
         metadata={
             "repeat_seeds": repeat_seeds,
             "t5_primary_cluster_method": t5_primary_method,
+            "t5_primary_silhouette": float(t5_selection["selected_silhouette"]),
             "dev_train_3759": {
                 "scope": "t5_early_exact_measured_dev_split",
                 "row_count": len(t5_tr_recs),
@@ -377,8 +380,18 @@ def run_stage1_build(
         },
         "raw_manifest": raw_manifest,
         "isolation_verification": isolation,
-        "t1_clustering": {"calibration": t1_cal, "structural": t1_struct},
-        "t2_clustering": {"calibration": t2_cal, "structural": t2_struct},
+        "t1_clustering": {
+            "calibration": t1_cal,
+            "structural": t1_struct,
+            "official_structural": _compact_structural(t1_off_summary),
+            "blind_selection": t1_blind_selection,
+        },
+        "t2_clustering": {
+            "calibration": t2_cal,
+            "structural": t2_struct,
+            "official_structural": _compact_structural(t2_off_summary),
+            "blind_selection": t2_blind_selection,
+        },
         "t5_clustering": {"structural": t5_struct},
         "t5_selection": t5_selection,
         "t5_primary_hit_distribution": t5_hit_dist,
@@ -415,6 +428,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"FAILED: {exc}", file=sys.stderr)
         return 1
     ver = res["report"]["isolation_verification"]
+    t1_blind = res["report"]["t1_clustering"]["blind_selection"]
+    t2_blind = res["report"]["t2_clustering"]["blind_selection"]
     sel = res["report"]["t5_selection"]
     hits = res["report"]["t5_primary_hit_distribution"]
     print(
@@ -423,7 +438,18 @@ def main(argv: list[str] | None = None) -> int:
         f"private_files={ver['private_files_verified']}"
     )
     print(
+        f"[t1_blind_check  ] method={t1_blind['selected_method']} "
+        f"silhouette={t1_blind['selected_silhouette']:.3f} "
+        f"mode={t1_blind['selection_mode']}"
+    )
+    print(
+        f"[t2_blind_check  ] method={t2_blind['selected_method']} "
+        f"silhouette={t2_blind['selected_silhouette']:.3f} "
+        f"mode={t2_blind['selection_mode']}"
+    )
+    print(
         f"[t5_primary      ] method={sel['selected_method']} "
+        f"silhouette={sel['selected_silhouette']:.3f} "
         f"mode={sel['selection_mode']} admissible={sel['admissible_count']} "
         f"within_gate={hits['within_series_gate_cluster_count']}"
     )

@@ -21,11 +21,13 @@ from assayloop.data import (
     cluster_murcko_scaffolds,
     compute_ari,
     compute_cross_set_nn_similarity,
+    compute_mean_silhouette,
     compute_morgan_tanimoto_matrix,
     compute_nmi_and_v_measure,
     parse_assay_measurement,
     parse_inchikey_blocks,
-    select_primary_t5_clustering,
+    prepare_distance_matrix,
+    select_primary_clustering,
     spearman_rank_corr,
     summarize_cluster_hit_distribution,
     summarize_structural_partition,
@@ -311,7 +313,73 @@ def test_verify_stage1_isolation_catches_all_leakage_modes(
         verify_stage1_isolation(root, cfg)
 
 
-def test_clustering_metrics_and_label_free_t5_selection_invariance() -> None:
+def test_compute_mean_silhouette_exact_and_edge_cases() -> None:
+    # Clean 2-cluster partition (N=4): intra dist 0.1, inter dist 0.9 -> s(i) = 8/9.
+    sim_two = [
+        [1.0, 0.9, 0.1, 0.1],
+        [0.9, 1.0, 0.1, 0.1],
+        [0.1, 0.1, 1.0, 0.9],
+        [0.1, 0.1, 0.9, 1.0],
+    ]
+    lbl_two = ["A", "A", "B", "B"]
+    assert compute_mean_silhouette(lbl_two, sim_two) == pytest.approx(8.0 / 9.0)
+
+    # Clean 3-pair partition (N=6) vs merging two pairs degrades Silhouette (8/9 -> 40/81).
+    sim_three = [
+        [1.0 if i == j else (0.9 if i // 2 == j // 2 else 0.1) for j in range(6)]
+        for i in range(6)
+    ]
+    lbl_three = ["A", "A", "B", "B", "C", "C"]
+    lbl_merged = ["AB", "AB", "AB", "AB", "C", "C"]
+    s_three = compute_mean_silhouette(lbl_three, sim_three)
+    s_merged = compute_mean_silhouette(lbl_merged, sim_three)
+    assert s_three == pytest.approx(8.0 / 9.0)
+    assert s_merged == pytest.approx(40.0 / 81.0)
+    assert s_merged < s_three
+
+    # Singleton contributes 0.0: (4 * (8/9) + 0) / 5 = 32/45.
+    sim_sing = [
+        [1.0 if i == j else (0.9 if (i < 4 and j < 4 and i // 2 == j // 2) else 0.1)
+         for j in range(5)]
+        for i in range(5)
+    ]
+    lbl_sing = ["A", "A", "B", "B", "S"]
+    assert compute_mean_silhouette(lbl_sing, sim_sing) == pytest.approx(32.0 / 45.0)
+
+    # Identical points yield zero denominator -> 0.0.
+    sim_ident = [[1.0] * 4 for _ in range(4)]
+    assert compute_mean_silhouette(["A", "A", "B", "B"], sim_ident) == pytest.approx(0.0)
+
+    # Asymmetric input is symmetrized before scoring.
+    sim_asym = [
+        [1.0, 1.0, 0.2, 0.0],
+        [0.8, 1.0, 0.0, 0.2],
+        [0.0, 0.2, 1.0, 0.8],
+        [0.2, 0.0, 1.0, 1.0],
+    ]
+    assert compute_mean_silhouette(lbl_two, sim_asym) == pytest.approx(8.0 / 9.0)
+
+    # Degenerate partitions return -1.0.
+    assert compute_mean_silhouette(["A"], [[1.0]]) == -1.0
+    assert compute_mean_silhouette(["A", "A", "A", "A"], sim_two) == -1.0
+    assert compute_mean_silhouette(["A", "B", "C", "D"], sim_two) == -1.0
+
+    if importlib.util.find_spec("sklearn") is not None:
+        from sklearn.metrics import silhouette_score
+
+        for labels, sim in (
+            (lbl_two, sim_two),
+            (lbl_three, sim_three),
+            (lbl_merged, sim_three),
+            (lbl_sing, sim_sing),
+            (lbl_two, sim_asym),
+        ):
+            dist = prepare_distance_matrix(sim)
+            expected = float(silhouette_score(dist, labels, metric="precomputed"))
+            assert compute_mean_silhouette(labels, sim) == pytest.approx(expected, abs=1e-9)
+
+
+def test_clustering_metrics_and_label_free_selection_invariance() -> None:
     y_true = ["A", "A", "A", "B", "B", "B"]
     assert compute_ari(y_true, ["X", "X", "X", "Y", "Y", "Y"]) == pytest.approx(1.0)
     ext = compute_nmi_and_v_measure(y_true, ["X", "X", "X", "Y", "Y", "Y"])
@@ -329,12 +397,17 @@ def test_clustering_metrics_and_label_free_t5_selection_invariance() -> None:
         sim,
         min_series_size=2,
     )
+    assert "silhouette_score" in st
+    assert st["silhouette_score"] == pytest.approx(
+        compute_mean_silhouette(["C1", "C1", "C2", "C3"], sim)
+    )
     assert st["singleton_count"] == 2
     assert st["largest_cluster_size"] == 2
     assert st["largest_cluster_fraction"] == pytest.approx(0.5)
     assert st["inter_leakage_rates"]["0.60"] == pytest.approx(0.5)
 
     collapsed = {
+        "silhouette_score": 0.95,
         "size_ge_15_cluster_count": 1,
         "size_ge_15_coverage": 1.0,
         "largest_cluster_fraction": 0.95,
@@ -342,7 +415,17 @@ def test_clustering_metrics_and_label_free_t5_selection_invariance() -> None:
         "inter_leakage_rates": {"0.50": 0.0, "0.60": 0.0, "0.70": 0.0},
         "nn_inversion_rate": 0.0,
     }
-    balanced = {
+    admissible_lo = {
+        "silhouette_score": 0.24,
+        "size_ge_15_cluster_count": 6,
+        "size_ge_15_coverage": 0.90,
+        "largest_cluster_fraction": 0.45,
+        "singleton_fraction": 0.02,
+        "inter_leakage_rates": {"0.50": 0.20, "0.60": 0.08, "0.70": 0.01},
+        "nn_inversion_rate": 0.02,
+    }
+    admissible_hi = {
+        "silhouette_score": 0.31,
         "size_ge_15_cluster_count": 8,
         "size_ge_15_coverage": 0.78,
         "largest_cluster_fraction": 0.26,
@@ -350,17 +433,35 @@ def test_clustering_metrics_and_label_free_t5_selection_invariance() -> None:
         "inter_leakage_rates": {"0.50": 0.30, "0.60": 0.10, "0.70": 0.02},
         "nn_inversion_rate": 0.08,
     }
-    cal = {
-        "mega_collapsed": {"ari": 0.90, "v_measure": 0.90},
-        "balanced_multi": {"ari": 0.55, "v_measure": 0.60},
+    summaries = {
+        "mega_collapsed": collapsed,
+        "coarse_lo_sil": admissible_lo,
+        "balanced_hi_sil": admissible_hi,
     }
-    sel = select_primary_t5_clustering(
-        {"mega_collapsed": collapsed, "balanced_multi": balanced},
-        cal,
-        cal,
+    sel = select_primary_clustering(summaries)
+    assert sel["selected_method"] == "balanced_hi_sil"
+    assert sel["selected_silhouette"] == pytest.approx(0.31)
+    assert sel["admissible_count"] == 2
+    assert sel["selection_mode"] == "admissible_best"
+
+    # Deterministic fallback ranks by guardrails passed, then Silhouette, then name.
+    fb = select_primary_clustering(
+        {
+            "mega_collapsed": collapsed,
+            "partial_hi": {
+                **admissible_hi,
+                "size_ge_15_cluster_count": 4,
+                "silhouette_score": 0.42,
+            },
+            "partial_lo": {
+                **admissible_lo,
+                "size_ge_15_cluster_count": 4,
+                "silhouette_score": 0.15,
+            },
+        }
     )
-    assert sel["selected_method"] == "balanced_multi"
-    assert sel["admissible_count"] == 1
+    assert fb["selection_mode"] == "guardrail_fallback"
+    assert fb["selected_method"] == "partial_hi"
 
     # Flipping hit labels leaves selection untouched while updating post-hoc hit summary.
     labels = ["G1"] * 15 + ["G2"] * 15
@@ -371,11 +472,7 @@ def test_clustering_metrics_and_label_free_t5_selection_invariance() -> None:
     assert dist_a["within_series_gate_cluster_count"] == 1
     assert dist_a["zero_hit_large_cluster_count"] == 1
     assert dist_b["within_series_gate_cluster_count"] == 2
-    assert sel == select_primary_t5_clustering(
-        {"mega_collapsed": collapsed, "balanced_multi": balanced},
-        cal,
-        cal,
-    )
+    assert sel == select_primary_clustering(summaries)
 
 
 def test_run_stage1_build_cli_end_to_end_fake_chemistry(tmp_path: Path) -> None:
@@ -573,17 +670,24 @@ def test_run_stage1_build_cli_end_to_end_fake_chemistry(tmp_path: Path) -> None:
         cross_nn_fn=fake_cross_nn,
     )
     assert out["report"]["isolation_verification"]["status"] == "PASSED"
+    assert "blind_selection" in out["report"]["t1_clustering"]
+    assert "official_structural" in out["report"]["t1_clustering"]
+    assert "blind_selection" in out["report"]["t2_clustering"]
+    assert "official_structural" in out["report"]["t2_clustering"]
+    assert "selected_silhouette" in out["report"]["t5_selection"]
     assert out["json_path"].is_file()
     assert out["md_path"].is_file()
     assert out["verification_path"].is_file()
     md = out["md_path"].read_text(encoding="utf-8")
     assert "先用大白话看结论" in md and "dev_train_3759.csv" in md
+    assert "Silhouette" in md and "综合分" not in md
 
 
 def test_rdkit_scipy_safeguards_squareform_murcko_and_order_invariance() -> None:
     pytest.importorskip("rdkit")
     pytest.importorskip("scipy")
     pytest.importorskip("numpy")
+    sklearn_metrics = pytest.importorskip("sklearn.metrics")
 
     # Discriminating N=4 matrix where lower- vs upper-triangular flattened order diverges.
     keys = [f"K{i}" for i in range(4)]
@@ -640,3 +744,14 @@ def test_rdkit_scipy_safeguards_squareform_murcko_and_order_invariance() -> None
         [("R1", "C[C@@H](N)c1ccccc1"), ("R2", "CCO")],
     )
     assert cross["Q1"] == pytest.approx(1.0)
+
+    # Cross-check exact Silhouette parity with scikit-learn on real Morgan Tanimoto distances.
+    pair_labels = ["aromatic" if k.startswith("CYC_") else "aliphatic" for k in ka]
+    sk_sil = float(
+        sklearn_metrics.silhouette_score(
+            prepare_distance_matrix(sim_a),
+            pair_labels,
+            metric="precomputed",
+        )
+    )
+    assert compute_mean_silhouette(pair_labels, sim_a) == pytest.approx(sk_sil, abs=1e-9)
