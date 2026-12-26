@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import math
 from pathlib import Path
 from typing import Any
 
@@ -56,13 +57,16 @@ def extract_t5_full_test_rows(
     expected_exact: int,
     expected_censored: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Recover exact and censored HLM test rows from raw data with unique ID checks."""
-    raw_by_id: dict[str, str] = {}
+    """Recover exact and censored HLM test rows from raw data with cross-file consistency."""
+    raw_by_id: dict[str, tuple[str, str]] = {}
     for row in raw_csv:
         rid = row.get(id_col, "").strip()
         if not rid or rid in raw_by_id:
             raise ValueError(f"Invalid or duplicate Molecule Name '{rid}' in t5_raw.")
-        raw_by_id[rid] = row.get(target_col, "").strip()
+        raw_by_id[rid] = (
+            row.get(smiles_col, "").strip(),
+            row.get(target_col, "").strip(),
+        )
     seen: set[str] = set()
     rows: list[dict[str, Any]] = []
     exact_count = 0
@@ -72,14 +76,41 @@ def extract_t5_full_test_rows(
         if not rid or rid in seen:
             raise ValueError(f"Invalid or duplicate Molecule Name '{rid}' in t5_test.")
         seen.add(rid)
+        if rid not in raw_by_id:
+            raise ValueError(f"Molecule Name '{rid}' in t5_test is absent from t5_raw.")
+        raw_smi, raw_val = raw_by_id[rid]
+        split_smi = row.get(smiles_col, "").strip()
+        if split_smi != raw_smi:
+            raise ValueError(
+                f"SMILES mismatch for '{rid}' between t5_test ('{split_smi}') "
+                f"and t5_raw ('{raw_smi}')."
+            )
         split_val = row.get(target_col, "").strip()
-        raw_val = raw_by_id.get(rid, "")
         if split_val:
             meas = parse_assay_measurement(split_val)
+            if not raw_val:
+                raise ValueError(
+                    f"Missing target in t5_raw for measured t5_test record '{rid}' "
+                    f"(test='{split_val}')."
+                )
+            raw_meas = parse_assay_measurement(raw_val)
+            if meas.modifier != raw_meas.modifier or not math.isclose(
+                meas.numeric_value, raw_meas.numeric_value, rel_tol=1e-9, abs_tol=1e-9
+            ):
+                raise ValueError(
+                    f"Target mismatch for '{rid}' between t5_test ('{split_val}') "
+                    f"and t5_raw ('{raw_val}')."
+                )
             exact_count += 1
-        elif raw_val.startswith(("<", ">")):
-            meas = parse_assay_measurement(raw_val)
-            censored_count += 1
+        elif raw_val:
+            raw_meas = parse_assay_measurement(raw_val)
+            if raw_meas.is_censored:
+                meas = raw_meas
+                censored_count += 1
+            else:
+                raise ValueError(
+                    f"Missing exact target in t5_test for '{rid}' (raw='{raw_val}')."
+                )
         else:
             continue
         rows.append(

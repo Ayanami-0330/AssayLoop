@@ -97,17 +97,34 @@ def compute_nmi_and_v_measure(
     }
 
 
-def compute_mean_silhouette(
+def _validate_square_sim_matrix(
     labels: Sequence[str],
     sim_matrix: Sequence[Sequence[float]],
-) -> float:
-    """Compute exact mean Silhouette score on symmetric clipped Tanimoto distances."""
+) -> int:
     n_items = len(labels)
     if n_items != len(sim_matrix):
         raise ValueError("labels length must match sim_matrix row count.")
     for row in sim_matrix:
         if len(row) != n_items:
             raise ValueError("sim_matrix must be a square 2D matrix.")
+    return n_items
+
+
+def _symmetrized_similarity(
+    sim_matrix: Sequence[Sequence[float]],
+    i: int,
+    j: int,
+) -> float:
+    sym_sim = 0.5 * (float(sim_matrix[i][j]) + float(sim_matrix[j][i]))
+    return min(1.0, max(0.0, sym_sim))
+
+
+def compute_mean_silhouette(
+    labels: Sequence[str],
+    sim_matrix: Sequence[Sequence[float]],
+) -> float:
+    """Compute exact mean Silhouette score on symmetric clipped Tanimoto distances."""
+    n_items = _validate_square_sim_matrix(labels, sim_matrix)
     if n_items < 2:
         return -1.0
 
@@ -133,13 +150,11 @@ def compute_mean_silhouette(
         own_size = cluster_sizes[ci]
         if own_size == 1:
             continue
-        row_i = sim_matrix[i]
         sums = [0.0] * n_clusters
         for j in range(n_items):
             if j == i:
                 continue
-            sym_sim = 0.5 * (float(row_i[j]) + float(sim_matrix[j][i]))
-            dist = min(1.0, max(0.0, 1.0 - sym_sim))
+            dist = 1.0 - _symmetrized_similarity(sim_matrix, i, j)
             sums[cids[j]] += dist
         a_i = sums[ci] / (own_size - 1)
         b_i = min(sums[c] / cluster_sizes[c] for c in range(n_clusters) if c != ci)
@@ -157,9 +172,7 @@ def summarize_structural_partition(
     min_series_size: int = 15,
 ) -> dict[str, Any]:
     """Compute pure label-free structural quality, Silhouette, leakage, and NN diagnostics."""
-    n_items = len(labels)
-    if n_items != len(sim_matrix):
-        raise ValueError("labels length must match sim_matrix row count.")
+    n_items = _validate_square_sim_matrix(labels, sim_matrix)
     counts = Counter(labels)
     sizes = sorted(counts.values(), reverse=True)
     largest_size = sizes[0] if sizes else 0
@@ -175,14 +188,13 @@ def summarize_structural_partition(
     inversion_count = 0
     compared_count = 0
     for i in range(n_items):
-        row = sim_matrix[i]
         lbl_i = labels[i]
         best_intra: float | None = None
         best_inter: float | None = None
         for j in range(n_items):
             if j == i:
                 continue
-            sim = float(row[j])
+            sim = _symmetrized_similarity(sim_matrix, i, j)
             if labels[j] == lbl_i:
                 best_intra = sim if best_intra is None or sim > best_intra else best_intra
             else:

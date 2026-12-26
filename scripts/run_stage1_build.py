@@ -325,6 +325,11 @@ def _run_all_task_clustering(
             },
             "t5_clustering": {"structural": t5_struct},
             "t5_selection": t5_sel,
+            "t5_hit_spec": {
+                "threshold": t5_hit_thr,
+                "operator": str(t5_hit_op),
+                "unit": str(t5_cfg["optimization"].get("unit", "")),
+            },
             "t5_primary_hit_distribution": t5_hit_dist,
             "t5_ood_nn_shift": t5_ood,
         },

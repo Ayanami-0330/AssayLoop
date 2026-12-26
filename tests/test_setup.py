@@ -262,5 +262,3 @@ def test_repository_hygiene_passes_and_catches_violations(tmp_path: Path) -> Non
     )
     for tag in expected_tags:
         assert tag in joined
-
-

@@ -37,6 +37,10 @@ from assayloop.data import (
     write_t5_dev_train_table,
     write_task_isolated_artifacts,
 )
+from assayloop.data.pool_builder import (
+    _scan_public_csv_for_leaks,
+    _scan_public_manifest_for_leaks,
+)
 
 _TEST_GUARDRAILS = {
     "max_singleton_fraction": 0.25,
@@ -241,19 +245,21 @@ def test_shuffle_first_anonymization_uniqueness_and_reproducibility() -> None:
 
 
 @pytest.mark.parametrize(
-    "mode",
+    ("mode", "expected_match"),
     [
-        "extra_col",
-        "raw_id_leak",
-        "series_leak",
-        "unshuffled_order",
-        "dev_overlap",
-        "hit_count_mismatch",
+        ("extra_col", "columns must be"),
+        ("raw_id_leak", "Raw identifier"),
+        ("series_leak", "Official series label"),
+        ("tampered_smiles_leak", "Official series label"),
+        ("unshuffled_order", "matches sorted raw row order"),
+        ("dev_overlap", "Overlap detected"),
+        ("hit_count_mismatch", "expected 1 hits"),
     ],
 )
 def test_verify_stage1_isolation_catches_all_leakage_modes(
     tmp_path: Path,
     mode: str,
+    expected_match: str,
 ) -> None:
     root = tmp_path / "AssayLoop_Data"
     cfg = _populate_mini_root(root, pool_size=12)
@@ -273,8 +279,13 @@ def test_verify_stage1_isolation_catches_all_leakage_modes(
         text = pub_t1.read_text(encoding="utf-8").replace("T1_R1_0001", "CPD_0_0000")
         pub_t1.write_text(text, encoding="utf-8")
     elif mode == "series_leak":
-        text = pub_t1.read_text(encoding="utf-8") + "#SeriesAlpha\n"
+        text = pub_t1.read_text(encoding="utf-8").replace("T1_R1_0001", "T1_SeriesAlpha")
         pub_t1.write_text(text, encoding="utf-8")
+    elif mode == "tampered_smiles_leak":
+        lines = pub_t1.read_text(encoding="utf-8").splitlines()
+        cid, _ = lines[1].split(",", 1)
+        lines[1] = f"{cid},SeriesAlpha"
+        pub_t1.write_text("\n".join(lines) + "\n", encoding="utf-8")
     elif mode == "unshuffled_order":
         with map_t1.open("r", encoding="utf-8", newline="") as handle:
             rows = list(csv.DictReader(handle))
@@ -338,8 +349,53 @@ def test_verify_stage1_isolation_catches_all_leakage_modes(
             }
         },
     )
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=expected_match):
         verify_stage1_isolation(root, cfg)
+
+
+def test_leak_scanner_boundaries_and_smiles_exemption() -> None:
+    # Legitimate standardized SMILES cell passes even when a series token resembles SMILES.
+    clean_csv = "cand_id,smiles\nT1_R1_0001,CCCCO\n"
+    _scan_public_csv_for_leaks(clean_csv, {"C1"}, {"CCCC"}, {"CCCCO"}, "pool.csv")
+
+    # Short raw IDs, underscore-prefixed series, and multi-word series are caught cleanly.
+    with pytest.raises(ValueError, match="Raw identifier"):
+        _scan_public_csv_for_leaks("cand_id,smiles\nC1,CCO\n", {"C1"}, set(), {"CCO"}, "p.csv")
+    with pytest.raises(ValueError, match="Official series label"):
+        _scan_public_csv_for_leaks(
+            "cand_id,smiles\nT1_SeriesAlpha,CCO\n", set(), {"SeriesAlpha"}, {"CCO"}, "p.csv"
+        )
+    with pytest.raises(ValueError, match="Official series label"):
+        _scan_public_csv_for_leaks(
+            "cand_id,smiles\nT1_R1_0001,note Series A\n", set(), {"Series A"}, {"CCO"}, "p.csv"
+        )
+    with pytest.raises(ValueError, match="Official series label"):
+        _scan_public_manifest_for_leaks(
+            json.dumps({"files": [{"rel_path": "t1/Series A.csv"}]}),
+            set(),
+            {"Series A"},
+            "manifest.json",
+        )
+
+
+def test_structural_partition_symmetrizes_consistently() -> None:
+    sim_asym = [
+        [1.0, 1.0, 0.2, 0.0],
+        [0.8, 1.0, 0.0, 0.2],
+        [0.0, 0.2, 1.0, 0.8],
+        [0.2, 0.0, 1.0, 1.0],
+    ]
+    sim_sym = [
+        [1.0, 0.9, 0.1, 0.1],
+        [0.9, 1.0, 0.1, 0.1],
+        [0.1, 0.1, 1.0, 0.9],
+        [0.1, 0.1, 0.9, 1.0],
+    ]
+    labels = ["A", "A", "B", "B"]
+    res_asym = summarize_structural_partition(labels, sim_asym, min_series_size=2)
+    res_sym = summarize_structural_partition(labels, sim_sym, min_series_size=2)
+    assert res_asym == res_sym
+    assert res_asym["silhouette_score"] == pytest.approx(compute_mean_silhouette(labels, sim_asym))
 
 
 def test_compute_mean_silhouette_exact_and_edge_cases() -> None:
@@ -777,15 +833,19 @@ def test_run_stage1_build_cli_end_to_end_fake_chemistry(tmp_path: Path) -> None:
     assert out["md_path"].is_file()
     assert out["verification_path"].is_file()
     md = out["md_path"].read_text(encoding="utf-8")
-    assert "## Executive Summary" in md and "dev_train_3759.csv" in md
-    assert "Silhouette" in md and "plateau" in md and "post-hoc anchored" in md
+    assert "## Executive Summary" in md and "Hits (<=4.5)" in md
+    assert "all_test_12" in md and "pre_E-0021088" in md
+    assert "N = 2" in md and "0/0" in md
+    assert "Silhouette" in md and "dev_train_3759.csv" not in md
+    assert "plateau" not in md and "post-hoc anchored" not in md
     assert "Section 3A" in md and "Section 3B" in md and "Castellanos" in md
     assert "d=0.55-0.75" in md and "d=0.45-0.75" not in md
 
-    # Confirm primary_clustering_family in YAML actively controls candidate_prefix at runtime.
+    # Confirm primary_clustering_family and hit_threshold in YAML drive runtime output.
     cfg_comp = tmp_path / "tasks_comp.yaml"
     cfg_payload = json.loads(cfg.read_text(encoding="utf-8"))
     cfg_payload["tasks"]["t5_openadmet_hlm"]["primary_clustering_family"] = "agg_comp_"
+    cfg_payload["tasks"]["t5_openadmet_hlm"]["optimization"]["hit_threshold"] = 8.6
     cfg_comp.write_text(json.dumps(cfg_payload), encoding="utf-8")
     out_comp = mod.run_stage1_build(
         data_root=tmp_path / "AssayLoop_Data",
@@ -798,6 +858,8 @@ def test_run_stage1_build_cli_end_to_end_fake_chemistry(tmp_path: Path) -> None:
     )
     assert out_comp["report"]["t5_selection"]["candidate_prefix"] == "agg_comp_"
     assert out_comp["report"]["t5_selection"]["selected_method"] == "agg_comp_d55"
+    md_comp = out_comp["md_path"].read_text(encoding="utf-8")
+    assert "Hits (<=8.6)" in md_comp and "hits_le_8.6" in md_comp
 
     # Missing required clustering block raises KeyError with zero silent fallback.
     cfg_no_cl = tmp_path / "tasks_no_clustering.yaml"

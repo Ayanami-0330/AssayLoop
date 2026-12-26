@@ -25,6 +25,7 @@ from assayloop.data import (
     classify_14_group_entities,
     classify_stereoisomer_pair,
     compute_censored_pool_quantiles,
+    extract_t5_full_test_rows,
     parse_assay_measurement,
     parse_inchikey_blocks,
     parse_standard_inchi_layers,
@@ -84,17 +85,18 @@ def _rec(
     ik14 = b2 = b3 = None
     if ik27 is not None:
         ik14, b2, b3 = parse_inchikey_blocks(ik27)
+    is_valid = outcome in {"valid_organic", "valid_inorganic"}
     mol = StandardizedMol(
         record_outcome=outcome,
-        standardized_smiles=f"SMI_{rid}" if outcome == "valid_organic" else None,
+        standardized_smiles=f"SMI_{rid}" if is_valid else None,
         inchikey_27=ik27,
         inchikey_14=ik14,
         inchikey_block2=b2,
         inchikey_block3=b3,
-        standard_inchi=inchi if outcome == "valid_organic" else None,
-        stereo_profile=stereo or (_stereo() if outcome == "valid_organic" else None),
+        standard_inchi=inchi if is_valid else None,
+        stereo_profile=stereo or (_stereo() if is_valid else None),
         excluded_by_chembl=outcome == "chembl_excluded",
-        num_parent_fragments=1 if outcome == "valid_organic" else 0,
+        num_parent_fragments=1 if is_valid else 0,
         is_organic=outcome == "valid_organic",
     )
     return StandardizedRecord(idx, rid, "C", parse_assay_measurement(val), mol, series_id=series)
@@ -507,6 +509,65 @@ def test_censored_pool_quantiles_and_no_hardcoded_threshold_defaults() -> None:
     assert computed == [{"quantile": 0.70, "value": pytest.approx(15.65)}]
 
 
+def test_valid_inorganic_record_conservation() -> None:
+    recs = [
+        _rec(0, "ORG", "7.0", ik27="AAAAAAAAAAAAAA-UHFFFAOYSA-N", inchi="InChI=1S/C2H6O"),
+        _rec(
+            1,
+            "INORG",
+            "5.0",
+            outcome="valid_inorganic",
+            ik27="MHAJPDPJQMAIIY-UHFFFAOYSA-N",
+            inchi="InChI=1S/H2O2/c1-2/h1-2H",
+        ),
+    ]
+    rep, entities = audit_split_records(recs, split_name="inorg_mix")
+    assert rep["layer1_records"]["conserved"] is True
+    assert rep["layer2_entities"]["conserved"] is True
+    assert len(entities) == 2
+    assert rep["structural_quality"]["entity_inorganic_count"] == 1
+
+
+def test_t5_loader_cross_file_consistency() -> None:
+    base_test = [
+        {"Molecule Name": "E-1", "SMILES": "CCO", "HLM CLint": "0.0"},
+        {"Molecule Name": "E-2", "SMILES": "CCC", "HLM CLint": ""},
+    ]
+    base_raw = [
+        {"Molecule Name": "E-1", "SMILES": "CCO", "HLM CLint": "0"},
+        {"Molecule Name": "E-2", "SMILES": "CCC", "HLM CLint": "< 4.5"},
+    ]
+    rows = extract_t5_full_test_rows(
+        base_test, base_raw, "Molecule Name", "SMILES", "HLM CLint", 1, expected_censored=1
+    )
+    assert len(rows) == 2
+
+    with pytest.raises(ValueError, match="absent from t5_raw"):
+        extract_t5_full_test_rows(
+            base_test, base_raw[:1], "Molecule Name", "SMILES", "HLM CLint", 1
+        )
+    with pytest.raises(ValueError, match="SMILES mismatch"):
+        bad_raw = [{**base_raw[0], "SMILES": "CCN"}, base_raw[1]]
+        extract_t5_full_test_rows(
+            base_test, bad_raw, "Molecule Name", "SMILES", "HLM CLint", 1
+        )
+    with pytest.raises(ValueError, match="Target mismatch"):
+        bad_raw = [{**base_raw[0], "HLM CLint": "< 0"}, base_raw[1]]
+        extract_t5_full_test_rows(
+            base_test, bad_raw, "Molecule Name", "SMILES", "HLM CLint", 1
+        )
+    with pytest.raises(ValueError, match="Target mismatch"):
+        bad_raw = [{**base_raw[0], "HLM CLint": "1.0"}, base_raw[1]]
+        extract_t5_full_test_rows(
+            base_test, bad_raw, "Molecule Name", "SMILES", "HLM CLint", 1
+        )
+    with pytest.raises(ValueError, match="Missing exact target"):
+        bad_raw = [base_raw[0], {**base_raw[1], "HLM CLint": "12.5"}]
+        extract_t5_full_test_rows(
+            base_test, bad_raw, "Molecule Name", "SMILES", "HLM CLint", 1
+        )
+
+
 def test_racemate_triplets_and_floor_pileup() -> None:
     grp = classify_14_group_entities(
         [
@@ -677,8 +738,42 @@ def test_run_stage1_audit_cli_end_to_end(tmp_path: Path) -> None:
     md = out["md_path"].read_text(encoding="utf-8")
     assert "## Executive Summary" in md and "E-0021088" in md and "flowchart LR" in md
     assert "15.65" in md
+    assert "N = 4" in md and "1 `< 4.5`" in md and "3 Exact Hits" in md and "Full 4 Hits" in md
+    assert "1010" not in md and "228" not in md and "Pyrimidine_bisamide" not in md
+    assert "dev_train_3759" not in md and "430" not in md
     assert r"| Split \| Status |" in md
     assert r"| `test_csv\|missing` |" in md
+
+    # Changing primary hit_threshold removes 4.5 and renders dynamically around 8.6.
+    alt_cfg = tmp_path / "tasks_alt_thr.yaml"
+    alt_text = cfg.read_text(encoding="utf-8")
+    alt_text = alt_text.replace("hit_threshold: 4.5", "hit_threshold: 8.6")
+    alt_text = alt_text.replace("        - {value: 4.5, label: late_test_assay_lloq}\n", "")
+    alt_cfg.write_text(alt_text, encoding="utf-8")
+    alt_out = mod.run_stage1_audit(
+        data_root=tmp_path / "AssayLoop_Data",
+        output_dir=tmp_path / "alt_audit_out",
+        verify_manifest=False,
+        standardizer_fn=fake_std,
+        tasks_config_path=alt_cfg,
+    )
+    alt_md = alt_out["md_path"].read_text(encoding="utf-8")
+    assert "<= 8.6" in alt_md
+    assert "1/2 = 50.0% censored hits" in alt_md
+
+    # Missing primary hit_threshold inside fixed_sensitivity_thresholds raises ValueError.
+    missing_primary_cfg = tmp_path / "tasks_missing_primary.yaml"
+    missing_primary_cfg.write_text(
+        cfg.read_text(encoding="utf-8").replace("hit_threshold: 4.5", "hit_threshold: 9.9"),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="fixed_sensitivity_thresholds"):
+        mod.run_stage1_audit(
+            data_root=tmp_path / "AssayLoop_Data",
+            verify_manifest=False,
+            standardizer_fn=fake_std,
+            tasks_config_path=missing_primary_cfg,
+        )
 
     # Missing required sensitivity threshold config fails loudly instead of falling back.
     bad_cfg = tmp_path / "tasks_missing_thr.yaml"
@@ -723,10 +818,15 @@ def test_chembl_standardizer_organic_rules_and_isotope_flag() -> None:
     quat = standardize_smiles_chembl("C[N+](C)(C)C.[Cl-]")
     assert quat.formal_charge == 1 and quat.has_permanent_charge
     assert quat.had_salt_or_solvent_stripped
-    assert (
-        standardize_smiles_chembl("c1ccccc1N(=O)=O").inchikey_27
-        == standardize_smiles_chembl("c1ccccc1[N+](=O)[O-]").inchikey_27
-    )
+    nitro = standardize_smiles_chembl("c1ccccc1[N+](=O)[O-]")
+    assert nitro.inchikey_27 == standardize_smiles_chembl("c1ccccc1N(=O)=O").inchikey_27
+    assert nitro.formal_charge == 0 and nitro.has_permanent_charge is False
+    dinitro = standardize_smiles_chembl("c1cc([N+](=O)[O-])ccc1[N+](=O)[O-]")
+    assert dinitro.formal_charge == 0 and dinitro.has_permanent_charge is False
+    azide = standardize_smiles_chembl("CCN=[N+]=[N-]")
+    assert azide.formal_charge == 0 and azide.has_permanent_charge is False
+    betaine = standardize_smiles_chembl("C[N+](C)(C)CC(=O)[O-]")
+    assert betaine.formal_charge == 0 and betaine.has_permanent_charge is True
     # Isotopic platinum complex stays excluded with had_isotope_stripped=False.
     iso_pt = standardize_smiles_chembl("[195Pt](Cl)(Cl)(N)N")
     assert iso_pt.record_outcome == "chembl_excluded" and iso_pt.had_isotope_stripped is False
@@ -787,3 +887,6 @@ def test_chembl_standardizer_invalid_excluded_and_mixture() -> None:
     )
     assert mix.record_outcome == "valid_organic"
     assert mix.is_mixture and mix.num_parent_fragments == 2
+    inorg = standardize_smiles_chembl("OO")
+    assert inorg.is_organic is False
+    assert inorg.record_outcome == "valid_inorganic"

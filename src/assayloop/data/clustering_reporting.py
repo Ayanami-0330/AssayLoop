@@ -19,6 +19,40 @@ def _cutoff_range_label(report: dict[str, Any]) -> str:
     return f"d={min(cutoffs):.2f}-{max(cutoffs):.2f}"
 
 
+def _fmt_cutoff(val: float) -> str:
+    text = f"{float(val):.4f}".rstrip("0")
+    return f"{text}0" if text.endswith(".") else text
+
+
+def _op_slug(operator: str) -> tuple[str, str]:
+    pairs = {
+        "<=": ("le", "gt"),
+        "<": ("lt", "ge"),
+        ">=": ("ge", "lt"),
+        ">": ("gt", "le"),
+    }
+    if operator not in pairs:
+        raise ValueError(f"Unsupported threshold operator '{operator}'.")
+    return pairs[operator]
+
+
+def _tanimoto_range_label(report: dict[str, Any]) -> str:
+    cutoffs = [float(val) for val in report["clustering_config"]["agglom_cutoffs"]]
+    if not cutoffs:
+        raise ValueError("report['clustering_config']['agglom_cutoffs'] must be non-empty.")
+    return f"{1.0 - max(cutoffs):.2f}-{1.0 - min(cutoffs):.2f}"
+
+
+def _admissible_cutoff_summary(sel: dict[str, Any]) -> str:
+    selected = str(sel["selected_method"])
+    others = [
+        str(row["method"])
+        for row in sel["ranking"]
+        if row["admissible"] and row["method"] != selected
+    ]
+    return ", ".join(f"`{name}`" for name in others) if others else "none"
+
+
 def _format_structural_cells(st: dict[str, Any]) -> list[Any]:
     return [
         st["n_clusters"],
@@ -36,6 +70,7 @@ _pct = fmt_pct
 
 def _overview(report: dict[str, Any]) -> list[str]:
     ver = report["isolation_verification"]
+    dev_meta = ver["t5_dev_train_metadata"]
     sel = report["t5_selection"]
     primary_method = sel["selected_method"]
     p_struct = report["t5_clustering"]["structural"][primary_method]
@@ -44,11 +79,19 @@ def _overview(report: dict[str, Any]) -> list[str]:
     t1_blind = report["t1_clustering"]["blind_selection"]
     t1_b_m = t1_blind["selected_method"]
     t1_b_cal = report["t1_clustering"]["calibration"][t1_b_m]
+    t1_best_ari_m, t1_best_ari_cal = max(
+        report["t1_clustering"]["calibration"].items(),
+        key=lambda item: float(item[1]["ari"]),
+    )
     t2_blind = report["t2_clustering"]["blind_selection"]
     t2_b_m = t2_blind["selected_method"]
     t2_b_cal = report["t2_clustering"]["calibration"][t2_b_m]
     cutoff_label = _cutoff_range_label(report)
+    sim_range = _tanimoto_range_label(report)
     baseline_count = len(report["t5_clustering"]["structural"]) - int(sel["candidate_count"])
+    overlap_txt = (
+        f"{ver['t5_dev_train_overlap_27']}/{ver['t5_dev_train_overlap_14']}"
+    )
     return [
         "# AssayLoop Stage 1 Part 2: Isolation Materialization & Backend Clustering",
         "",
@@ -62,11 +105,11 @@ def _overview(report: dict[str, Any]) -> list[str]:
             "was executed on Google Colab pure CPU. For tasks without official chemical "
             "series labels, UPGMA average-linkage clustering (`agg_avg_`) over achiral "
             "ECFP4 Tanimoto distances was adopted as the standard primary family across "
-            f"the post-hoc anchored coarse-series cutoff grid `{cutoff_label}` (mean "
-            "intra-cluster Tanimoto 0.25-0.45), selecting a representative cutoff via "
-            "four Stage-3 testability guardrails plus mean Silhouette score (Rousseeuw, "
-            f"1987; Guo & Ballester, 2025). All {baseline_count} alternative partitions "
-            "(Murcko, Butina, Complete Linkage) remain stored as sensitivity columns."
+            f"the cutoff grid `{cutoff_label}` (mean intra-cluster Tanimoto `{sim_range}`), "
+            "selecting a representative cutoff via four Stage-3 testability guardrails "
+            "plus mean Silhouette score (Rousseeuw, 1987; Guo & Ballester, 2025). "
+            f"All {baseline_count} alternative partitions (Murcko, Butina, Complete "
+            "Linkage) remain stored as sensitivity columns."
         ),
         "",
         "### Key Findings",
@@ -74,23 +117,23 @@ def _overview(report: dict[str, Any]) -> list[str]:
             f"- **Zero-leakage physical isolation (`{ver['status']}`)**: "
             "All three tasks use shuffle-first anonymization (`cand_id`, `smiles` only); "
             f"SHA-256 manifests verified **{ver['processed_files_verified']}** public files "
-            f"and **{ver['private_files_verified']}** private files, with T5 early "
-            "`dev_train_3759.csv` isolated in `private_gt/` (0/0 overlap with test)."
+            f"and **{ver['private_files_verified']}** private files, with the T5 early "
+            f"dev split (`N = {dev_meta['row_count']:,}`) isolated in `private_gt/` "
+            f"({overlap_txt} 27-char/14-char overlap with test)."
         ),
         (
             f"- **T5 primary clustering representative (`{primary_method}`)**: "
             f"Within `{sel['candidate_prefix']}` (`{cutoff_label}`, "
             f"`{sel['admissible_count']}/{sel['candidate_count']}` passing all 4 guardrails, "
-            f"mode `{sel['selection_mode']}`), `{primary_method}` is selected as the "
-            "representative cutoff from the shallow `d=0.55-0.65` Silhouette plateau "
-            f"(Silhouette **{_fmt(sel['selected_silhouette'])}**): "
+            f"mode `{sel['selection_mode']}`), `{primary_method}` achieved the highest "
+            f"admissible mean Silhouette (**{_fmt(sel['selected_silhouette'])}**): "
             f"**{p_struct['n_clusters']}** clusters, largest cluster "
             f"**{_pct(p_struct['largest_cluster_fraction'])}**, singletons "
             f"**{_pct(p_struct['singleton_fraction'])}**, `size>=15` coverage "
             f"**{_pct(p_struct['size_ge_15_coverage'])}**, cross-cluster `>=0.60` "
             f"Tanimoto neighbor rate **{_pct(p_struct['inter_leakage_rates']['0.60'])}**, "
             f"and nearest-neighbor inversion rate **{_pct(p_struct['nn_inversion_rate'])}**. "
-            "Stage 3 reports clustering sensitivity across `d=0.55/0.65/0.70`."
+            f"Additional admissible cutoffs: {_admissible_cutoff_summary(sel)}."
         ),
         (
             f"- **T1 / T2 external reference comparison**: Applying the same "
@@ -100,9 +143,9 @@ def _overview(report: dict[str, Any]) -> list[str]:
             f"vs. official `SERIES_ID`) and `{t2_b_m}` on T2 "
             f"(Silhouette **{_fmt(t2_blind['selected_silhouette'])}**, "
             f"ARI **{_fmt(t2_b_cal['ari'])}** / V-measure **{_fmt(t2_b_cal['v_measure'])}**). "
-            "Because unsupervised Silhouette only partially aligns with curated medicinal "
-            "chemistry series (e.g., T1 `d=0.70` reaches ARI 0.794), T1 and T2 retain "
-            "official `SERIES_ID` directly as their primary grouping."
+            f"The highest-ARI T1 partition is `{t1_best_ari_m}` "
+            f"(ARI **{_fmt(t1_best_ari_cal['ari'])}**); T1 and T2 retain official "
+            "`SERIES_ID` directly as their primary grouping."
         ),
         (
             f"- **Post-selection Stage 3 power & OOD shift**: Under `{primary_method}`, "
@@ -110,7 +153,8 @@ def _overview(report: dict[str, Any]) -> list[str]:
             "`size>=15 & hits>=5` (covering "
             f"**{_pct(p_hits['within_series_gate_coverage'])}** of T5), with "
             f"**{p_hits['zero_hit_large_cluster_count']}** zero-hit large clusters. "
-            "T5 `test_full_1010` to `dev_train_3759` 1-NN Morgan Tanimoto median is "
+            f"T5 test (`N = {ood_all['count']:,}`) to early dev "
+            f"(`N = {dev_meta['row_count']:,}`) 1-NN Morgan Tanimoto median is "
             f"**{_fmt(ood_all['quantiles']['p50'])}** "
             f"(P90: **{_fmt(ood_all['quantiles']['p90'])}**)."
         ),
@@ -172,15 +216,19 @@ def _render_isolation_section(ver: dict[str, Any]) -> list[str]:
         )
     )
     meta = ver["t5_dev_train_metadata"]
+    overlap_txt = (
+        f"{ver['t5_dev_train_overlap_27']} / {ver['t5_dev_train_overlap_14']}"
+    )
     lines.extend(
         [
             "",
             (
-                f"- T5 private dev split: `dev_train_3759.csv` (scope `{meta['scope']}`, "
+                f"- T5 private dev split (scope `{meta['scope']}`, "
                 f"**{meta['row_count']}** rows = "
                 f"**{_pct(meta['share_of_early_assayed_total'])}** of early assayed total; "
                 f"**{meta['early_censored_records_count']}** early censored rows remain in "
-                "raw archives); 27-char / 14-char overlap with T5 test pool is **0 / 0**."
+                "raw archives); 27-char / 14-char overlap with T5 test pool is "
+                f"**{overlap_txt}**."
             ),
             "",
         ]
@@ -289,15 +337,14 @@ def _render_t5_section(report: dict[str, Any]) -> list[str]:
         )
     ]
     lines = [
-        f"## Section 3A: T5 UPGMA (`{prefix}`) Cutoff Plateau Selection ({cutoff_label})",
+        f"## Section 3A: T5 UPGMA (`{prefix}`) Cutoff Selection ({cutoff_label})",
         "",
         (
             f"- Selected representative: **`{sel['selected_method']}`** "
             f"(mode `{sel['selection_mode']}`, guardrails passed: "
             f"{sel['admissible_count']}/{sel['candidate_count']}, "
-            f"Silhouette **{_fmt(sel['selected_silhouette'])}**; `{cutoff_label}` is "
-            "post-hoc anchored to coarse chemotype granularity; Stage 3 runs sensitivity "
-            "across the `d=0.55-0.65` plateau and `d=0.70`)."
+            f"Silhouette **{_fmt(sel['selected_silhouette'])}**; other admissible cutoffs: "
+            f"{_admissible_cutoff_summary(sel)})."
         ),
         (
             "- Metric note: `Inter >=0.60` is the share of molecules having any cross-cluster "
@@ -383,15 +430,28 @@ def _render_t5_section(report: dict[str, Any]) -> list[str]:
             "",
         ]
     )
+    hit_spec = report["t5_hit_spec"]
+    hit_thr_txt = _fmt_cutoff(float(hit_spec["threshold"]))
+    hit_op = str(hit_spec["operator"])
+    hit_slug, non_hit_slug = _op_slug(hit_op)
+    dev_n = report["isolation_verification"]["t5_dev_train_metadata"]["row_count"]
     lines.extend(
         render_md_table(
-            ["Cluster ID", "Size", "Hits (<=4.5)", "Hit Rate", "Within-Series Gate"],
+            [
+                "Cluster ID",
+                "Size",
+                f"Hits ({hit_op}{hit_thr_txt})",
+                "Hit Rate",
+                "Within-Series Gate",
+            ],
             c_rows,
             ["l", "r", "r", "r", "c"],
         )
     )
 
     ood = report["t5_ood_nn_shift"]
+    n_test = ood["overall"]["count"]
+    cutoff_id = ood["cutoff_id"]
     o_rows = [
         [
             label,
@@ -404,17 +464,20 @@ def _render_t5_section(report: dict[str, Any]) -> list[str]:
             _fmt(info["quantiles"]["p90"]),
         ]
         for label, info in (
-            ("all_test_1010", ood["overall"]),
-            ("pre_E-0021088", ood["pre_cutoff"]),
-            ("post_E-0021088", ood["post_cutoff"]),
-            ("hits_le_4.5", ood["hits"]),
-            ("non_hits_gt_4.5", ood["non_hits"]),
+            (f"all_test_{n_test}", ood["overall"]),
+            (f"pre_{cutoff_id}", ood["pre_cutoff"]),
+            (f"post_{cutoff_id}", ood["post_cutoff"]),
+            (f"hits_{hit_slug}_{hit_thr_txt}", ood["hits"]),
+            (f"non_hits_{non_hit_slug}_{hit_thr_txt}", ood["non_hits"]),
         )
     ]
     lines.extend(
         [
             "",
-            "## 5. T5 Nearest-Neighbor Tanimoto Shift (`test_full_1010` to `dev_train_3759`)",
+            (
+                f"## 5. T5 Nearest-Neighbor Tanimoto Shift "
+                f"(test `N={n_test:,}` to early dev `N={dev_n:,}`)"
+            ),
             "",
             (
                 "- 1-NN Morgan Tanimoto shift follows Guo & Ballester (2025) and "

@@ -290,7 +290,7 @@ def _aggregate_entities_27(valid_records: Sequence[StandardizedRecord]) -> list[
     grouped: dict[str, list[StandardizedRecord]] = {}
     for rec in valid_records:
         if rec.mol.inchikey_27 is None:
-            raise ValueError(f"Valid organic record '{rec.record_id}' lacks inchikey_27.")
+            raise ValueError(f"Valid standardized record '{rec.record_id}' lacks inchikey_27.")
         grouped.setdefault(rec.mol.inchikey_27, []).append(rec)
     entities: list[Entity27Summary] = []
     for ik27 in sorted(grouped):
@@ -416,7 +416,9 @@ def audit_split_records(
     """Run two orthogonal conserved ledgers on a single curated dataset split."""
     invalid = [r for r in records if r.mol.record_outcome == "invalid_smiles"]
     excluded = [r for r in records if r.mol.record_outcome == "chembl_excluded"]
-    valid = [r for r in records if r.mol.record_outcome == "valid_organic"]
+    valid = [
+        r for r in records if r.mol.record_outcome in {"valid_organic", "valid_inorganic"}
+    ]
     entities = _aggregate_entities_27(valid)
     singleton_27 = sum(ent.row_count for ent in entities if ent.row_count == 1)
     dup_27 = sum(ent.row_count for ent in entities if ent.row_count >= 2)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import io
 import json
 import random
 import re
@@ -52,6 +53,7 @@ DEV_TRAIN_COLUMNS = [
     "needs_3d_stereo_enumeration",
 ]
 _ISO_DATE_RE = re.compile(r"\b20\d{2}-\d{2}-\d{2}\b")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _FORBIDDEN_CENSOR_TOKENS = ("< 4.5", "<4.5", "> 252.5", ">252.5")
 
 
@@ -396,23 +398,110 @@ def _verify_manifest_files(base_dir: Path, manifest_path: Path) -> tuple[dict[st
     return manifest, len(files)
 
 
-def _scan_public_text_for_leaks(
-    text: str,
-    raw_ids: set[str],
-    official_series: set[str],
-    source_label: str,
-) -> None:
+def _boundary_pattern(tokens: set[str]) -> re.Pattern[str] | None:
+    non_empty = sorted((tok for tok in tokens if tok), key=len, reverse=True)
+    if not non_empty:
+        return None
+    joined = "|".join(re.escape(tok) for tok in non_empty)
+    return re.compile(rf"(?<![A-Za-z0-9])(?:{joined})(?![A-Za-z0-9])")
+
+
+def _scan_text_headers_for_leaks(text: str, source_label: str) -> None:
     if _ISO_DATE_RE.search(text):
         raise ValueError(f"ISO date string leaked in {source_label}.")
     for token in _FORBIDDEN_CENSOR_TOKENS:
         if token in text:
             raise ValueError(f"Censored target token '{token}' leaked in {source_label}.")
-    for raw_id in raw_ids:
-        if (len(raw_id) >= 5 or raw_id.startswith("E-")) and raw_id in text:
-            raise ValueError(f"Raw identifier '{raw_id}' leaked in {source_label}.")
-    for series in official_series:
-        if len(series) >= 4 and series in text:
-            raise ValueError(f"Official series label '{series}' leaked in {source_label}.")
+
+
+def _scan_value_against_forbidden(
+    value: str,
+    raw_ids: set[str],
+    official_series: set[str],
+    raw_re: re.Pattern[str] | None,
+    series_re: re.Pattern[str] | None,
+    source_label: str,
+) -> None:
+    stripped = value.strip()
+    if stripped in raw_ids:
+        raise ValueError(f"Raw identifier '{stripped}' leaked in {source_label}.")
+    if stripped in official_series:
+        raise ValueError(f"Official series label '{stripped}' leaked in {source_label}.")
+    if raw_re is not None:
+        raw_match = raw_re.search(value)
+        if raw_match is not None:
+            raise ValueError(f"Raw identifier '{raw_match.group(0)}' leaked in {source_label}.")
+    if series_re is not None:
+        series_match = series_re.search(value)
+        if series_match is not None:
+            raise ValueError(
+                f"Official series label '{series_match.group(0)}' leaked in {source_label}."
+            )
+
+
+def _scan_public_csv_for_leaks(
+    text: str,
+    raw_ids: set[str],
+    official_series: set[str],
+    allowed_smiles: set[str],
+    source_label: str,
+) -> None:
+    _scan_text_headers_for_leaks(text, source_label)
+    raw_re = _boundary_pattern(raw_ids)
+    series_re = _boundary_pattern(official_series)
+    rows = list(csv.reader(io.StringIO(text)))
+    if not rows:
+        return
+    header = rows[0]
+    smiles_idx = header.index("smiles") if "smiles" in header else None
+    for cell in header:
+        _scan_value_against_forbidden(
+            cell, raw_ids, official_series, raw_re, series_re, source_label
+        )
+    for row in rows[1:]:
+        for col_idx, cell in enumerate(row):
+            if col_idx == smiles_idx and cell in allowed_smiles:
+                continue
+            _scan_value_against_forbidden(
+                cell, raw_ids, official_series, raw_re, series_re, source_label
+            )
+
+
+def _iter_manifest_strings(node: Any, parent_key: str = "") -> list[str]:
+    if isinstance(node, str):
+        if parent_key == "columns" and node in PUBLIC_POOL_COLUMNS:
+            return []
+        if _HEX64_RE.match(node):
+            return []
+        return [node]
+    if isinstance(node, list):
+        items: list[str] = []
+        for elem in node:
+            items.extend(_iter_manifest_strings(elem, parent_key=parent_key))
+        return items
+    if isinstance(node, dict):
+        items = []
+        for key, val in node.items():
+            items.append(str(key))
+            items.extend(_iter_manifest_strings(val, parent_key=str(key)))
+        return items
+    return []
+
+
+def _scan_public_manifest_for_leaks(
+    text: str,
+    raw_ids: set[str],
+    official_series: set[str],
+    source_label: str,
+) -> None:
+    _scan_text_headers_for_leaks(text, source_label)
+    payload = json.loads(text)
+    raw_re = _boundary_pattern(raw_ids)
+    series_re = _boundary_pattern(official_series)
+    for value in _iter_manifest_strings(payload):
+        _scan_value_against_forbidden(
+            value, raw_ids, official_series, raw_re, series_re, source_label
+        )
 
 
 def _verify_single_repeat(
@@ -435,8 +524,13 @@ def _verify_single_repeat(
         raise ValueError(f"{pub_path} columns must be {PUBLIC_POOL_COLUMNS}.")
     if pub_n != expected_size:
         raise ValueError(f"{pub_path} expected {expected_size} rows, got {pub_n}.")
-    _scan_public_text_for_leaks(
-        pub_path.read_text(encoding="utf-8"), raw_ids, official_series, str(pub_path)
+    allowed_smiles = {r["standardized_smiles"] for r in gt_by_ik27.values()}
+    _scan_public_csv_for_leaks(
+        pub_path.read_text(encoding="utf-8"),
+        raw_ids,
+        official_series,
+        allowed_smiles,
+        str(pub_path),
     )
     pub_rows = _read_csv_dicts(pub_path)
     map_rows = _read_csv_dicts(map_path)
@@ -492,7 +586,7 @@ def _verify_task_isolation(
         raise ValueError(f"{task_key} ground_truth count/uniqueness mismatch.")
     raw_ids = {r["raw_id"] for r in gt_rows if r["raw_id"]}
     official_series = {r["official_series"] for r in gt_rows if r["official_series"]}
-    _scan_public_text_for_leaks(
+    _scan_public_manifest_for_leaks(
         proc_mf_text, raw_ids, official_series, "stage1_processed_manifest.json"
     )
     prefix = str(cfg["cand_id_prefix"])

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import platform
 import sys
 from datetime import datetime, timezone
@@ -45,9 +46,14 @@ def _resolve_t5_thresholds(
     t5_te_full_recs: Sequence[StandardizedRecord],
 ) -> tuple[tuple[float, ...], dict[str, Any]]:
     opt = t5_cfg["optimization"]
+    primary_thr = float(opt["hit_threshold"])
     fixed_specs = opt["fixed_sensitivity_thresholds"]
     quantile_specs = opt["quantile_sensitivity_levels"]
     fixed_vals = [float(item["value"]) for item in fixed_specs]
+    if not any(math.isclose(val, primary_thr, abs_tol=1e-9) for val in fixed_vals):
+        raise ValueError(
+            f"T5 primary hit_threshold {primary_thr} must appear in fixed_sensitivity_thresholds."
+        )
     quantile_levels = [float(item["quantile"]) for item in quantile_specs]
     thresholds, computed_quantiles = resolve_t5_sensitivity_thresholds(
         t5_te_full_recs,
@@ -63,6 +69,9 @@ def _resolve_t5_thresholds(
         for spec, row in zip(quantile_specs, computed_quantiles)
     ]
     meta = {
+        "primary_hit_threshold": primary_thr,
+        "primary_threshold_operator": str(opt["threshold_operator"]),
+        "target_unit": str(opt.get("unit", "mL/min/kg")),
         "fixed": [
             {"value": float(item["value"]), "label": str(item["label"])}
             for item in fixed_specs
