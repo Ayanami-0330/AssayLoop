@@ -338,7 +338,12 @@ def fetch_rcsb_chemcomp_smiles(ccd_id: str, *, timeout_sec: float = 20.0) -> str
     except OSError:
         return None
     desc = data.get("rcsb_chem_comp_descriptor") or {}
-    smiles = desc.get("smiles_stereo") or desc.get("smiles")
+    smiles = (
+        desc.get("SMILES_stereo")
+        or desc.get("SMILES")
+        or desc.get("smiles_stereo")
+        or desc.get("smiles")
+    )
     return str(smiles).strip() if smiles else None
 
 

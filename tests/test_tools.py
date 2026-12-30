@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import csv
 import importlib.util
+import io
 import json
+import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -136,15 +138,15 @@ def _ok_row(
 
 
 def test_top_level_imports_require_zero_heavy_packages() -> None:
-    heavy = ("rdkit", "torch", "lightgbm", "Bio")
-    assert all(name not in sys.modules for name in heavy)
-    import assayloop.tools.adapters.base  # noqa: F401
-    import assayloop.tools.gates  # noqa: F401
-    import assayloop.tools.reporting  # noqa: F401
-    import assayloop.tools.sanitizer  # noqa: F401
-    import assayloop.tools.schema  # noqa: F401
-
-    assert all(name not in sys.modules for name in heavy)
+    check_code = (
+        "import sys; "
+        "import assayloop.tools.adapters.base, assayloop.tools.gates, "
+        "assayloop.tools.reporting, assayloop.tools.sanitizer, assayloop.tools.schema; "
+        "heavy = ('rdkit', 'torch', 'lightgbm', 'Bio'); "
+        "loaded = [name for name in heavy if name in sys.modules]; "
+        "assert not loaded, f'Heavy packages loaded at import time: {loaded}'"
+    )
+    subprocess.run([sys.executable, "-c", check_code], check=True)
 
 
 def test_schema_whitelist_bundle_roundtrip_and_tamper_detection(tmp_path: Path) -> None:
@@ -869,3 +871,23 @@ def test_persist_cpu_state_merges_across_isolated_cpu_runs(tmp_path: Path) -> No
     assert "IK1-UHFFFAOYSA-N" in stereo["t1_mmp8"]
     assert repro["t1_mmp8"]["autodock4zn"]["passed"] is True
     assert repro["t5_openadmet_hlm"]["admet_ai"]["passed"] is True
+
+
+def test_fetch_rcsb_chemcomp_smiles_reads_uppercase_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    import assayloop.tools.receptors as receptors_mod
+
+    payload = json.dumps(
+        {"rcsb_chem_comp_descriptor": {"SMILES_stereo": "c1ccccc1", "SMILES": "c1ccccc1"}}
+    ).encode("utf-8")
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            self.close()
+
+    monkeypatch.setattr(
+        receptors_mod.urllib.request, "urlopen", lambda *_a, **_kw: _FakeResp(payload)
+    )
+    assert receptors_mod.fetch_rcsb_chemcomp_smiles("QZK") == "c1ccccc1"

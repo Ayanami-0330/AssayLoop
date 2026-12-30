@@ -113,6 +113,8 @@ class AdmetAiAdapter(ToolAdapter):
         work_dir: Path | None = None,
         **kwargs: Any,
     ) -> AdapterRunResult:
+        if os.environ.get("MPLBACKEND", "").startswith("module://"):
+            os.environ["MPLBACKEND"] = "Agg"
         try:
             from admet_ai import ADMETModel
         except ImportError:
@@ -169,7 +171,7 @@ def _execute_smartcyp_cli(
     t0 = time.perf_counter()
     proc = subprocess.run(
         [
-            java_exe, "-jar", str(jar_path), "-nohtml", "-csv",
+            java_exe, "-jar", str(jar_path), "-nohtml",
             "-outputdir", str(scratch), str(smi_file),
         ],
         capture_output=True, text=True, check=False,
