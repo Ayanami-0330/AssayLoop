@@ -36,4 +36,23 @@ layer1_free_analysis:
     - lightgbm
     - posebusters
 
-layer2_tools: []
+layer2_tools:
+  - tool_id: metalprognet
+    tasks: ["t1_mmp8"]
+    paradigm: metal_gnn_rescorer
+    version: "github_main_audit_2026-12-30"
+    source_citation: "Jiang et al. (Chem. Sci. 2023, Table 3 & Fig. 2d)"
+    training_data_cutoff: "PDBbind v2020 metal subset (3,079 complexes)"
+    artifact_or_weight_sha256: "unavailable"
+    unit_test_passed: false
+    leakage_audit_27char_inchikey: "0/430 (t1_mmp8_pdbbind_v2020_metal_3079 conservative snapshot)"
+    leakage_audit_14char_inchikey: "0/430 (t1_mmp8_pdbbind_v2020_metal_3079 conservative snapshot)"
+    pocket_template_similarity_logged: "2D part1 p50=0.458 p90=0.661 max=1.000"
+    uncached_sec_per_mol: null
+    failure_rate: null
+    status: excluded
+    exclusion_reason: excluded_unavailable_weights
+    decision_notes: >-
+      Official predict_mt_chembl.py restricts dock_engine to glide or plants; Vina checkpoints in
+      predict_mt.py reference private /apdcephfs author paths; public Google Drive model_save.zip
+      archive link failed download via gdown. Excluded prior to Phase 2B L4 GPU allocation.

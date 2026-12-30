@@ -7,6 +7,7 @@ environments import this module cleanly.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -50,7 +51,23 @@ def _prepare_ligand_3d_sdf(smiles: str, out_sdf: Path, seed: int) -> bool:
     return out_sdf.is_file()
 
 
-def _convert_sdf_to_pdbqt(in_sdf: Path, out_pdbqt: Path) -> bool:
+def _resolve_timeouts(kwargs: Mapping[str, Any]) -> tuple[float, float]:
+    runtime_cfg = kwargs.get("runtime_cfg") or {}
+    prep_timeout = float(
+        kwargs.get("prep_timeout_sec") or runtime_cfg.get("prep_timeout_sec", 120.0)
+    )
+    fast_timeout = float(
+        kwargs.get("timeout_sec") or runtime_cfg.get("fast_subprocess_timeout_sec", 180.0)
+    )
+    return prep_timeout, fast_timeout
+
+
+def _convert_sdf_to_pdbqt(
+    in_sdf: Path,
+    out_pdbqt: Path,
+    *,
+    prep_timeout_sec: float = 120.0,
+) -> bool:
     try:
         from meeko import MoleculePreparation
         from meeko import PDBQTWriterLegacy
@@ -69,9 +86,13 @@ def _convert_sdf_to_pdbqt(in_sdf: Path, out_pdbqt: Path) -> bool:
         obabel = shutil.which("obabel")
         if obabel is None:
             return False
-        subprocess.run(
-            [obabel, "-isdf", str(in_sdf), "-opdbqt", "-O", str(out_pdbqt)], check=False
-        )
+        try:
+            subprocess.run(
+                [obabel, "-isdf", str(in_sdf), "-opdbqt", "-O", str(out_pdbqt)],
+                timeout=prep_timeout_sec, check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return False
         return out_pdbqt.is_file()
 
 
@@ -80,7 +101,13 @@ def _parse_vina_pdbqt_score(pdbqt_path: Path) -> float | None:
     return float(match.group(1)) if match else None
 
 
-def _convert_pose_to_sanitized_sdf(src_pose: Path, dest_sdf: Path, inchikey_27: str) -> bool:
+def _convert_pose_to_sanitized_sdf(
+    src_pose: Path,
+    dest_sdf: Path,
+    inchikey_27: str,
+    *,
+    prep_timeout_sec: float = 120.0,
+) -> bool:
     if not src_pose.is_file():
         return False
     if src_pose.suffix.lower() == ".sdf":
@@ -93,10 +120,13 @@ def _convert_pose_to_sanitized_sdf(src_pose: Path, dest_sdf: Path, inchikey_27: 
     if obabel is None:
         return False
     tmp_sdf = dest_sdf.with_suffix(".tmp.sdf")
-    subprocess.run(
-        [obabel, "-ipdbqt", str(src_pose), "-osdf", "-O", str(tmp_sdf), "-m"],
-        capture_output=True, check=False,
-    )
+    try:
+        subprocess.run(
+            [obabel, "-ipdbqt", str(src_pose), "-osdf", "-O", str(tmp_sdf), "-m"],
+            capture_output=True, timeout=prep_timeout_sec, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False
     first = next(iter(sorted(tmp_sdf.parent.glob(f"{tmp_sdf.stem}*.sdf"))), tmp_sdf)
     if not first.is_file():
         return False
@@ -148,12 +178,13 @@ class UniDockVinaAdapter(ToolAdapter):
     def _run_one(
         self, exe: str, receptor_pdbqt: Path, box: Mapping[str, float],
         scratch: Path, ikey: str, smi: str, idx: int, seed: int,
+        *, prep_timeout_sec: float = 120.0, fast_timeout_sec: float = 180.0,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
         lig_sdf, lig_pdbqt = scratch / f"{ikey}_{idx}.sdf", scratch / f"{ikey}_{idx}.pdbqt"
         if not _prepare_ligand_3d_sdf(smi, lig_sdf, seed + idx):
             return _fail_outcome("prep_failed", t0)
-        if not _convert_sdf_to_pdbqt(lig_sdf, lig_pdbqt):
+        if not _convert_sdf_to_pdbqt(lig_sdf, lig_pdbqt, prep_timeout_sec=prep_timeout_sec):
             return _fail_outcome("prep_failed", t0)
         cmd = [
             exe, "--receptor", str(receptor_pdbqt), "--gpu_batch", str(lig_pdbqt),
@@ -162,7 +193,12 @@ class UniDockVinaAdapter(ToolAdapter):
             "--num_modes", str(int(self.config.get("num_modes", 1))),
             "--seed", str(seed), "--dir", str(scratch),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        try:
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=fast_timeout_sec, check=False
+            )
+        except subprocess.TimeoutExpired:
+            return _fail_outcome("timeout", t0)
         out_pdbqt = scratch / f"{lig_pdbqt.stem}_out.pdbqt"
         if proc.returncode != 0 or not out_pdbqt.is_file():
             return _fail_outcome("docking_failed", t0)
@@ -192,6 +228,7 @@ class UniDockVinaAdapter(ToolAdapter):
                 task_id=task_id, molecules=molecules, isomers_by_key=isomers_by_key,
                 error_code="prep_failed", tool_version="unidock_vina",
             )
+        prep_timeout, fast_timeout = _resolve_timeouts(kwargs)
         box = _load_box(receptor_dir)
         poses_dir = output_bundle_dir / "poses"
         poses_dir.mkdir(parents=True, exist_ok=True)
@@ -201,11 +238,13 @@ class UniDockVinaAdapter(ToolAdapter):
             self.run_isomer_loop(
                 mol=mol, iso_entry=isomers_by_key.get(mol.inchikey_27, {}),
                 score_one_isomer=lambda s, i, m=mol: self._run_one(
-                    exe, rec_pdbqt, box, scratch, m.inchikey_27, s, i, seed
+                    exe, rec_pdbqt, box, scratch, m.inchikey_27, s, i, seed,
+                    prep_timeout_sec=prep_timeout, fast_timeout_sec=fast_timeout,
                 ),
                 finalize_winner=lambda w, _s, m=mol: (
                     _convert_pose_to_sanitized_sdf(
-                        Path(str(w["pose_path"])), poses_dir / f"{m.inchikey_27}.sdf", m.inchikey_27
+                        Path(str(w["pose_path"])), poses_dir / f"{m.inchikey_27}.sdf",
+                        m.inchikey_27, prep_timeout_sec=prep_timeout,
                     ), {},
                 ),
             )
@@ -217,24 +256,40 @@ class UniDockVinaAdapter(ToolAdapter):
         )
 
 
+def _resolve_gnina_receptor(receptor_dir: Path | None) -> Path | None:
+    if receptor_dir is None:
+        return None
+    prot_pdb = receptor_dir / "receptor_protonated.pdb"
+    if prot_pdb.is_file():
+        return prot_pdb
+    pdbqt = receptor_dir / "receptor_clean.pdbqt"
+    return pdbqt if pdbqt.is_file() else None
+
+
 class GninaAdapter(ToolAdapter):
     """GNINA 1.3 running independent docking search plus 3D CNN affinity scoring."""
 
     def _run_one(
-        self, exe: str, receptor_pdb: Path, box: Mapping[str, float],
+        self, exe: str, receptor_path: Path, box: Mapping[str, float],
         scratch: Path, ikey: str, smi: str, idx: int, seed: int,
+        *, fast_timeout_sec: float = 180.0,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
         lig_sdf, out_sdf = scratch / f"{ikey}_{idx}.sdf", scratch / f"{ikey}_{idx}_gnina.sdf"
         if not _prepare_ligand_3d_sdf(smi, lig_sdf, seed + idx):
             return _fail_outcome("prep_failed", t0)
         cmd = [
-            exe, "--receptor", str(receptor_pdb), "--ligand", str(lig_sdf), "--out", str(out_sdf),
+            exe, "--receptor", str(receptor_path), "--ligand", str(lig_sdf), "--out", str(out_sdf),
             *_box_cli_args(box),
             "--exhaustiveness", str(int(self.config.get("exhaustiveness", 8))),
             "--num_modes", str(int(self.config.get("num_modes", 1))), "--seed", str(seed),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        try:
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=fast_timeout_sec, check=False
+            )
+        except subprocess.TimeoutExpired:
+            return _fail_outcome("timeout", t0)
         if proc.returncode != 0 or not out_sdf.is_file():
             return _fail_outcome("docking_failed", t0)
         parsed = _parse_gnina_sdf_props(out_sdf)
@@ -261,12 +316,13 @@ class GninaAdapter(ToolAdapter):
                 task_id=task_id, molecules=molecules, isomers_by_key=isomers_by_key,
                 error_code="missing_dependency", diagnostics={"binary": "gnina"},
             )
-        rec_pdb = (receptor_dir / "receptor_clean.pdb") if receptor_dir else None
-        if rec_pdb is None or not rec_pdb.is_file():
+        rec_path = _resolve_gnina_receptor(receptor_dir)
+        if rec_path is None:
             return self.build_failed_result(
                 task_id=task_id, molecules=molecules, isomers_by_key=isomers_by_key,
                 error_code="prep_failed", tool_version="gnina_1_3",
             )
+        prep_timeout, fast_timeout = _resolve_timeouts(kwargs)
         box = _load_box(receptor_dir)
         poses_dir = output_bundle_dir / "poses"
         poses_dir.mkdir(parents=True, exist_ok=True)
@@ -276,11 +332,13 @@ class GninaAdapter(ToolAdapter):
             self.run_isomer_loop(
                 mol=mol, iso_entry=isomers_by_key.get(mol.inchikey_27, {}),
                 score_one_isomer=lambda s, i, m=mol: self._run_one(
-                    exe, rec_pdb, box, scratch, m.inchikey_27, s, i, seed
+                    exe, rec_path, box, scratch, m.inchikey_27, s, i, seed,
+                    fast_timeout_sec=fast_timeout,
                 ),
                 finalize_winner=lambda w, _s, m=mol: (
                     _convert_pose_to_sanitized_sdf(
-                        Path(str(w["pose_path"])), poses_dir / f"{m.inchikey_27}.sdf", m.inchikey_27
+                        Path(str(w["pose_path"])), poses_dir / f"{m.inchikey_27}.sdf",
+                        m.inchikey_27, prep_timeout_sec=prep_timeout,
                     ), dict(w.get("extra_metrics", {})),
                 ),
             )
@@ -298,13 +356,14 @@ class AutoDock4Adapter(ToolAdapter):
     def _run_one(
         self, exe: str, maps_prefix: Path, scratch: Path,
         ikey: str, smi: str, idx: int, seed: int,
+        *, prep_timeout_sec: float = 120.0, fast_timeout_sec: float = 180.0,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
         lig_sdf, lig_pdbqt = scratch / f"{ikey}_{idx}.sdf", scratch / f"{ikey}_{idx}.pdbqt"
         out_pdbqt = scratch / f"{ikey}_{idx}_ad4.pdbqt"
         if not _prepare_ligand_3d_sdf(smi, lig_sdf, seed + idx):
             return _fail_outcome("prep_failed", t0)
-        if not _convert_sdf_to_pdbqt(lig_sdf, lig_pdbqt):
+        if not _convert_sdf_to_pdbqt(lig_sdf, lig_pdbqt, prep_timeout_sec=prep_timeout_sec):
             return _fail_outcome("prep_failed", t0)
         cmd = [
             exe, "--ligand", str(lig_pdbqt), "--maps", str(maps_prefix),
@@ -312,7 +371,12 @@ class AutoDock4Adapter(ToolAdapter):
             "--exhaustiveness", str(int(self.config.get("exhaustiveness", 8))),
             "--num_modes", str(int(self.config.get("num_modes", 1))), "--seed", str(seed),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        try:
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=fast_timeout_sec, check=False
+            )
+        except subprocess.TimeoutExpired:
+            return _fail_outcome("timeout", t0)
         if proc.returncode != 0 or not out_pdbqt.is_file():
             return _fail_outcome("docking_failed", t0)
         score = _parse_vina_pdbqt_score(out_pdbqt)
@@ -341,6 +405,7 @@ class AutoDock4Adapter(ToolAdapter):
                 task_id=task_id, molecules=molecules, isomers_by_key=isomers_by_key,
                 error_code="prep_failed", tool_version=f"vina12_{self.tool_id}",
             )
+        prep_timeout, fast_timeout = _resolve_timeouts(kwargs)
         prefix = maps_dir / ("receptor_tz" if self.tool_id == "autodock4zn" else "receptor")
         poses_dir = output_bundle_dir / "poses"
         poses_dir.mkdir(parents=True, exist_ok=True)
@@ -350,11 +415,13 @@ class AutoDock4Adapter(ToolAdapter):
             self.run_isomer_loop(
                 mol=mol, iso_entry=isomers_by_key.get(mol.inchikey_27, {}),
                 score_one_isomer=lambda s, i, m=mol: self._run_one(
-                    exe, prefix, scratch, m.inchikey_27, s, i, seed
+                    exe, prefix, scratch, m.inchikey_27, s, i, seed,
+                    prep_timeout_sec=prep_timeout, fast_timeout_sec=fast_timeout,
                 ),
                 finalize_winner=lambda w, _s, m=mol: (
                     _convert_pose_to_sanitized_sdf(
-                        Path(str(w["pose_path"])), poses_dir / f"{m.inchikey_27}.sdf", m.inchikey_27
+                        Path(str(w["pose_path"])), poses_dir / f"{m.inchikey_27}.sdf",
+                        m.inchikey_27, prep_timeout_sec=prep_timeout,
                     ), {},
                 ),
             )
@@ -385,10 +452,12 @@ def _invoke_metalprognet_runner(
     script: Path,
     payload_path: Path,
     result_path: Path,
+    *,
+    timeout_sec: float = 180.0,
 ) -> dict[str, float]:
     proc = subprocess.run(
         [py_exe, str(script), "--input", str(payload_path), "--output", str(result_path)],
-        capture_output=True, text=True, check=False,
+        capture_output=True, text=True, timeout=timeout_sec, check=False,
     )
     if proc.returncode != 0 or not result_path.is_file():
         raise RuntimeError(f"MetalProGNet runner failed with code {proc.returncode}.")
@@ -461,9 +530,11 @@ class MetalProGNetAdapter(ToolAdapter):
                 error_code="missing_dependency", tool_version="metalprognet",
                 diagnostics={"weight_check": weight_info},
             )
+        _, fast_timeout = _resolve_timeouts(kwargs)
         return self._score_from_upstream(
             task_id, molecules, isomers_by_key, Path(upstream_dir),
             output_bundle_dir, receptor_dir, py_exe, Path(sc_path), weight_info,
+            fast_timeout_sec=fast_timeout,
         )
 
     def _score_from_upstream(
@@ -471,6 +542,7 @@ class MetalProGNetAdapter(ToolAdapter):
         isomers_by_key: Mapping[str, Mapping[str, Any]], upstream_dir: Path,
         output_bundle_dir: Path, receptor_dir: Path | None, py_exe: str,
         script_path: Path, weight_info: Mapping[str, Any],
+        *, fast_timeout_sec: float = 180.0,
     ) -> AdapterRunResult:
         from assayloop.tools.schema import read_tool_output_bundle
 
@@ -491,8 +563,18 @@ class MetalProGNetAdapter(ToolAdapter):
         in_json.write_text(
             json.dumps({"receptor_pdb": rec_str, "items": ok_items}), encoding="utf-8"
         )
+        batch_timeout = fast_timeout_sec * max(1, math.ceil(len(ok_items) / 100))
         t0 = time.perf_counter()
-        scores = _invoke_metalprognet_runner(py_exe, script_path, in_json, out_json)
+        try:
+            scores = _invoke_metalprognet_runner(
+                py_exe, script_path, in_json, out_json, timeout_sec=batch_timeout
+            )
+        except subprocess.TimeoutExpired:
+            return self.build_failed_result(
+                task_id=task_id, molecules=molecules, isomers_by_key=isomers_by_key,
+                error_code="timeout", tool_version="metalprognet",
+                diagnostics={"weight_check": dict(weight_info), "timeout_sec": batch_timeout},
+            )
         per_mol = (time.perf_counter() - t0) / max(1, len(ok_items))
         poses_dir = output_bundle_dir / "poses"
         poses_dir.mkdir(parents=True, exist_ok=True)

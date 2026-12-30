@@ -246,17 +246,27 @@ def _parse_boltz_outputs(
         ligand_chain_index=lig_idx,
     )
     primary = metrics["pair_chains_iptm_l2p"]
+    extra_aff: dict[str, float | None] = {}
     if predict_affinity:
         aff_hits = sorted(out_sub.rglob("affinity_*.json"))
-        primary = (
-            _opt_float(json.loads(aff_hits[0].read_text(encoding="utf-8")), "affinity_pred_value")
-            if aff_hits else None
-        )
+        aff_data = json.loads(aff_hits[0].read_text(encoding="utf-8")) if aff_hits else {}
+        raw_aff = _opt_float(aff_data, "affinity_pred_value")
+        aff_prob = _opt_float(aff_data, "affinity_probability_binary")
+        primary = (6.0 - raw_aff) if raw_aff is not None else None
+        extra_aff = {
+            "affinity_pred_value": raw_aff,
+            "affinity_probability_binary": aff_prob,
+        }
     return {
         "status": "ok" if primary is not None else "failed",
         "error_code": "" if primary is not None else "invalid_output",
         "score": primary, "pose_path": str(cif_hits[0]), "runtime_sec": elapsed,
-        "extra_metrics": {**metrics, "cif_prot_indices": str(prot_idx), "cif_lig_index": lig_idx},
+        "extra_metrics": {
+            **metrics,
+            **extra_aff,
+            "cif_prot_indices": str(prot_idx),
+            "cif_lig_index": lig_idx,
+        },
     }
 
 
@@ -292,6 +302,7 @@ class Boltz2Adapter(ToolAdapter):
         msa_by_chain: Mapping[str, Path],
         predict_affinity: bool,
         seed: int,
+        timeout_sec: float = 600.0,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
         inp_yaml, out_sub = scratch / f"{ikey}_{idx}.yaml", scratch / f"{ikey}_{idx}_out"
@@ -308,7 +319,16 @@ class Boltz2Adapter(ToolAdapter):
             cmd.append("--use_msa_server")
         if bool(self.config.get("write_full_pae", False)):
             cmd.append("--write_full_pae")
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        try:
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=timeout_sec, check=False
+            )
+        except subprocess.TimeoutExpired:
+            return {
+                "status": "failed",
+                "error_code": "timeout",
+                "runtime_sec": time.perf_counter() - t0,
+            }
         elapsed = time.perf_counter() - t0
         if proc.returncode != 0:
             return {"status": "failed", "error_code": "cofolding_failed", "runtime_sec": elapsed}
@@ -343,13 +363,18 @@ class Boltz2Adapter(ToolAdapter):
         scratch = (work_dir or output_bundle_dir / "_scratch") / self.tool_id
         scratch.mkdir(parents=True, exist_ok=True)
         pred_aff = self.tool_id == "boltz2_aff"
+        runtime_cfg = kwargs.get("runtime_cfg") or {}
+        timeout_sec = float(
+            kwargs.get("timeout_sec") or runtime_cfg.get("cofolding_subprocess_timeout_sec", 600.0)
+        )
         rows = [
             self.run_isomer_loop(
                 mol=mol,
                 iso_entry=isomers_by_key.get(mol.inchikey_27, {}),
                 score_one_isomer=lambda smi, idx, m=mol: self._run_single_isomer(
                     exe, scratch, m.inchikey_27, smi, idx, chain_sequences=seqs,
-                    ions=ions, msa_by_chain=msa_map, predict_affinity=pred_aff, seed=seed,
+                    ions=ions, msa_by_chain=msa_map, predict_affinity=pred_aff,
+                    seed=seed, timeout_sec=timeout_sec,
                 ),
                 finalize_winner=lambda win, ws, m=mol: _finalize_boltz_winner(
                     poses_dir, m.inchikey_27, win, ws

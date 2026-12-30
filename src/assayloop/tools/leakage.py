@@ -164,10 +164,11 @@ def compute_2d_template_similarity_summary(
     """Compute per-query max 2D Morgan (ECFP4, r=2, 2048-bit) Tanimoto vs reference ligands."""
     from rdkit import Chem
     from rdkit import DataStructs
-    from rdkit.Chem import AllChem
+    from rdkit.Chem import rdFingerprintGenerator
 
+    gen = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
     ref_fps = [
-        AllChem.GetMorganFingerprintAsBitVect(mol, 2, nBits=2048)
+        gen.GetFingerprint(mol)
         for smi in reference_smiles
         if (mol := Chem.MolFromSmiles(smi)) is not None
     ]
@@ -179,7 +180,7 @@ def compute_2d_template_similarity_summary(
         if mol is None:
             out.append(0.0)
             continue
-        fp = AllChem.GetMorganFingerprintAsBitVect(mol, 2, nBits=2048)
+        fp = gen.GetFingerprint(mol)
         out.append(float(max(DataStructs.BulkTanimotoSimilarity(fp, ref_fps))))
     return out
 

@@ -276,6 +276,23 @@ def _validate_budget_gpu_tier(cfg: dict[str, Any], cfg_file: Path) -> None:
         )
 
 
+def _validate_runtime_timeouts(cfg: dict[str, Any], cfg_file: Path) -> None:
+    gates_cfg = cfg.get("gates")
+    runtime_cfg = gates_cfg.get("runtime") if isinstance(gates_cfg, dict) else None
+    if not isinstance(runtime_cfg, dict):
+        raise ValueError(f"Expected 'gates.runtime' mapping in {cfg_file}.")
+    for key in (
+        "prep_timeout_sec",
+        "fast_subprocess_timeout_sec",
+        "cofolding_subprocess_timeout_sec",
+    ):
+        raw_val = runtime_cfg.get(key)
+        if not isinstance(raw_val, (int, float)) or isinstance(raw_val, bool) or raw_val <= 0:
+            raise ValueError(
+                f"gates.runtime.{key} in {cfg_file} must be a positive number."
+            )
+
+
 def load_pilot_tools(config_path: Path | str | None = None) -> dict[str, Any]:
     """Load and validate Stage 2 tool, receptor, gate, and budget specifications."""
     repo_root = get_repo_root()
@@ -296,4 +313,5 @@ def load_pilot_tools(config_path: Path | str | None = None) -> dict[str, Any]:
                 f"(resolved to {recipe_path})."
             )
     _validate_budget_gpu_tier(cfg, cfg_file)
+    _validate_runtime_timeouts(cfg, cfg_file)
     return cfg

@@ -182,6 +182,55 @@ def measure_ion_distance_to_box(
     }
 
 
+def measure_removed_buffers_to_ligand(
+    raw_pdb_text: str,
+    ligand_coords: Sequence[tuple[float, float, float]],
+    buffer_resnames: Collection[str],
+) -> dict[str, dict[str, Any]]:
+    """Measure min distance from non-water removed buffer residues to co-crystal ligand atoms."""
+    if not ligand_coords:
+        return {}
+    targets = sorted(
+        {name.strip().upper() for name in buffer_resnames if name.strip().upper() != "HOH"}
+    )
+    atoms = _parse_pdb_atom_coords(raw_pdb_text)
+    result: dict[str, dict[str, Any]] = {}
+    for resname in targets:
+        buf_atoms = [a for a in atoms if a["resname"] == resname]
+        if not buf_atoms:
+            continue
+        min_d = min(_dist(a["coord"], lc) for a in buf_atoms for lc in ligand_coords)
+        result[resname] = {
+            "atom_count": len(buf_atoms),
+            "min_distance_to_ligand_angstrom": min_d,
+        }
+    return result
+
+
+def check_retained_ion_counts(
+    clean_pdb_text: str,
+    expected_ions: Mapping[str, int],
+) -> dict[str, Any]:
+    """Verify HETATM ion counts in cleaned PDB match the configured retained_ions mapping."""
+    expected = {str(k).strip().upper(): int(v) for k, v in expected_ions.items()}
+    actual: dict[str, int] = {}
+    for atom in _parse_pdb_atom_coords(clean_pdb_text):
+        if atom["record"] == "HETATM":
+            rn = str(atom["resname"]).upper()
+            actual[rn] = actual.get(rn, 0) + 1
+    mismatches = {
+        rn: {"expected": expected.get(rn, 0), "actual": actual.get(rn, 0)}
+        for rn in sorted(set(expected) | set(actual))
+        if expected.get(rn, 0) != actual.get(rn, 0)
+    }
+    return {
+        "passed": not mismatches,
+        "expected": expected,
+        "actual": actual,
+        "mismatches": mismatches,
+    }
+
+
 def _his_neighbors_for_zn(
     zn_coord: tuple[float, float, float],
     his_n_atoms: Sequence[Mapping[str, Any]],
@@ -203,6 +252,24 @@ def _his_neighbors_for_zn(
     return matches
 
 
+def _find_non_n_his_clashes(
+    zn_coord: tuple[float, float, float],
+    his_non_n: Sequence[Mapping[str, Any]],
+    max_dist: float,
+) -> list[dict[str, Any]]:
+    return [
+        {
+            "chain": atom["chain"],
+            "resseq": atom["resseq"],
+            "atom": atom["name"],
+            "element": atom["element"],
+            "zn_atom_angstrom": d_zn_a,
+        }
+        for atom in his_non_n
+        if (d_zn_a := _dist(zn_coord, atom["coord"])) <= max_dist
+    ]
+
+
 def _find_his_proton_clashes(
     zn_coord: tuple[float, float, float],
     his_h_atoms: Sequence[Mapping[str, Any]],
@@ -220,42 +287,46 @@ def _find_his_proton_clashes(
     ]
 
 
-def _evaluate_zn_contacts(
+def _select_catalytic_zn(
     zn_atoms: Sequence[Mapping[str, Any]],
-    his_n: Sequence[Mapping[str, Any]],
-    his_h: Sequence[Mapping[str, Any]],
-    quality_gates: Mapping[str, Any],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    zn_min = float(quality_gates["zn_n_min_angstrom"])
-    zn_max = float(quality_gates["zn_n_max_angstrom"])
-    clash_min = float(quality_gates["zn_h_clash_min_angstrom"])
-    best_matches: list[dict[str, Any]] = []
-    clashes: list[dict[str, Any]] = []
-    for zn in zn_atoms:
-        matches = _his_neighbors_for_zn(zn["coord"], his_n, zn_min, zn_max)
-        if len(matches) > len(best_matches):
-            best_matches = matches
-        clashes.extend(_find_his_proton_clashes(zn["coord"], his_h, clash_min))
-    return best_matches, clashes
+    ligand_coords: Sequence[tuple[float, float, float]] | None,
+    box: Mapping[str, float] | None,
+) -> Mapping[str, Any]:
+    if ligand_coords:
+        return min(
+            zn_atoms,
+            key=lambda zn: min(_dist(zn["coord"], lc) for lc in ligand_coords),
+        )
+    if box is not None:
+        center = (float(box["center_x"]), float(box["center_y"]), float(box["center_z"]))
+        return min(zn_atoms, key=lambda zn: _dist(zn["coord"], center))
+    if len(zn_atoms) == 1:
+        return zn_atoms[0]
+    raise ValueError(
+        "Multiple ZN atoms present; provide ligand_coords or box to identify the catalytic ZN."
+    )
 
 
 def _split_zn_atoms(
     atoms: Sequence[Mapping[str, Any]],
-) -> tuple[list[Any], list[Any], list[Any], list[Any]]:
+) -> tuple[list[Any], list[Any], list[Any], list[Any], list[Any]]:
     zn = [a for a in atoms if a["resname"] == "ZN"]
     hs = [a for a in atoms if a["element"] == "H"]
     his_n = [a for a in atoms if a["resname"] == "HIS" and a["element"] == "N"]
+    his_non_n = [a for a in atoms if a["resname"] == "HIS" and a["element"] not in {"N", "H"}]
     his_h = [a for a in hs if a["resname"] == "HIS"]
-    return zn, hs, his_n, his_h
+    return zn, hs, his_n, his_non_n, his_h
 
 
 def check_zn_his_coordination_geometry(
     pdb_text: str,
     *,
     quality_gates: Mapping[str, Any],
+    ligand_coords: Sequence[tuple[float, float, float]] | None = None,
+    box: Mapping[str, float] | None = None,
 ) -> dict[str, Any]:
     """Verify catalytic Zn2+ histidine coordination geometry after pH 7.4 protonation."""
-    zn_atoms, h_atoms, his_n, his_h = _split_zn_atoms(_parse_pdb_atom_coords(pdb_text))
+    zn_atoms, h_atoms, his_n, his_non_n, his_h = _split_zn_atoms(_parse_pdb_atom_coords(pdb_text))
     if not zn_atoms:
         return {"passed": False, "reason": "No ZN atoms found.", "catalytic_his_count": 0}
     if not h_atoms:
@@ -265,14 +336,29 @@ def check_zn_his_coordination_geometry(
             "catalytic_his_count": 0,
             "protonated": False,
         }
-    best_matches, clashes = _evaluate_zn_contacts(zn_atoms, his_n, his_h, quality_gates)
+    cat_zn = _select_catalytic_zn(zn_atoms, ligand_coords, box)
+    matches = _his_neighbors_for_zn(
+        cat_zn["coord"],
+        his_n,
+        float(quality_gates["zn_n_min_angstrom"]),
+        float(quality_gates["zn_n_max_angstrom"]),
+    )
+    non_n_clashes = _find_non_n_his_clashes(
+        cat_zn["coord"], his_non_n, float(quality_gates["zn_non_n_max_angstrom"])
+    )
+    clash_min = float(quality_gates["zn_h_clash_min_angstrom"])
+    clashes = [
+        item for zn in zn_atoms for item in _find_his_proton_clashes(zn["coord"], his_h, clash_min)
+    ]
     expected_his = int(quality_gates["expected_catalytic_his_count"])
     return {
-        "passed": len(best_matches) >= expected_his and not clashes,
+        "passed": len(matches) >= expected_his and not non_n_clashes and not clashes,
         "protonated": True,
-        "catalytic_his_count": len(best_matches),
+        "catalytic_zn": f"{cat_zn['chain']}:{cat_zn['resseq']}",
+        "catalytic_his_count": len(matches),
         "expected_his_count": expected_his,
-        "coordinating_histidines": best_matches,
+        "coordinating_histidines": matches,
+        "non_n_his_clashes": non_n_clashes,
         "proton_clashes": clashes,
     }
 
@@ -302,11 +388,13 @@ def evaluate_receptor_gates(
     delta_r = float(metrics["r_free"]) - float(metrics["r_work"])
     missing_heavy = int(metrics["missing_pocket_heavy_atoms"])
     zn_ok = bool(metrics["zn_his_geometry_passed"]) if require_zn_check else True
+    ion_ok = bool(metrics.get("retained_ion_count_passed", True))
     gate1 = (
         float(metrics["r_free"]) <= float(quality_gates["max_r_free"])
         and abs(delta_r) <= float(quality_gates["max_r_free_minus_r_work"])
         and missing_heavy <= int(quality_gates["max_missing_pocket_heavy_atoms"])
         and zn_ok
+        and ion_ok
     )
     smiles_resolved = bool(metrics.get("ligand_smiles_resolved", False))
     gate2 = (
@@ -324,6 +412,7 @@ def evaluate_receptor_gates(
         "gate3_redock_rmsd": gate3,
         "all_passed": gate1 and gate2 and gate3,
         "delta_r": delta_r,
+        "retained_ion_count_passed": ion_ok,
         "ligand_smiles_resolved": smiles_resolved,
         "max_2d_ecfp4_tanimoto": metrics.get("max_2d_ecfp4_tanimoto"),
     }
@@ -425,34 +514,134 @@ def extract_cocrystal_ligand_lines(
     return select_highest_occupancy_pdb_lines(matched)
 
 
-def _strip_rigid_pdbqt_headers(pdbqt_path: Path) -> None:
-    """Keep only rigid receptor coordinate records accepted by AutoDock Vina 1.2."""
+def _strip_non_coordinate_records(path: Path) -> None:
+    """Keep strictly ATOM, HETATM, TER, and END lines while preserving duplicate H names."""
     allowed = {"ATOM", "HETATM", "TER", "END"}
-    lines = pdbqt_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     kept = [line for line in lines if line[:6].strip() in allowed]
-    pdbqt_path.write_text("\n".join(kept) + "\n", encoding="utf-8")
+    path.write_text("\n".join(kept) + "\n", encoding="utf-8")
 
 
-def _prepare_protonated_receptor(clean_pdb: Path, out_dir: Path) -> tuple[Path, Path | None]:
-    """Protonate cleaned PDB at pH 7.4 and produce a rigid docking PDBQT via OpenBabel."""
+def _prepare_protonated_receptor(
+    clean_pdb: Path,
+    out_dir: Path,
+    *,
+    prep_timeout_sec: float = 120.0,
+) -> tuple[Path, Path | None]:
+    """Protonate cleaned PDB at pH 7.4 and produce header-stripped PDB and PDBQT files."""
     prot_pdb = out_dir / "receptor_protonated.pdb"
     pdbqt = out_dir / "receptor_clean.pdbqt"
     obabel = shutil.which("obabel")
     if obabel is None:
         return clean_pdb, None
-    subprocess.run(
-        [obabel, "-ipdb", str(clean_pdb), "-opdb", "-O", str(prot_pdb), "-p", "7.4"],
-        capture_output=True,
-        check=False,
-    )
-    subprocess.run(
-        [obabel, "-ipdb", str(prot_pdb), "-opdbqt", "-O", str(pdbqt), "-xr"],
-        capture_output=True,
-        check=False,
-    )
+    try:
+        subprocess.run(
+            [obabel, "-ipdb", str(clean_pdb), "-opdb", "-O", str(prot_pdb), "-p", "7.4"],
+            capture_output=True, timeout=prep_timeout_sec, check=False,
+        )
+        if prot_pdb.is_file():
+            _strip_non_coordinate_records(prot_pdb)
+        src_for_pdbqt = prot_pdb if prot_pdb.is_file() else clean_pdb
+        subprocess.run(
+            [obabel, "-ipdb", str(src_for_pdbqt), "-opdbqt", "-O", str(pdbqt), "-xr"],
+            capture_output=True, timeout=prep_timeout_sec, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return (prot_pdb if prot_pdb.is_file() else clean_pdb), None
     if pdbqt.is_file():
-        _strip_rigid_pdbqt_headers(pdbqt)
+        _strip_non_coordinate_records(pdbqt)
     return (prot_pdb if prot_pdb.is_file() else clean_pdb), (pdbqt if pdbqt.is_file() else None)
+
+
+def _count_pdbqt_polar_hydrogens(pdbqt_path: Path) -> int:
+    count = 0
+    for line in pdbqt_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if line[:6].strip() not in {"ATOM", "HETATM"}:
+            continue
+        tokens = line.split()
+        if tokens and tokens[-1] == "HD":
+            count += 1
+    return count
+
+
+def _candidate_protonated_templates(lig_smiles: str) -> list[str]:
+    candidates: list[str] = []
+    if importlib.util.find_spec("dimorphite_dl") is not None:
+        try:
+            from dimorphite_dl import protonate_smiles
+
+            variants = protonate_smiles(lig_smiles, ph_min=7.4, ph_max=7.4, max_variants=4)
+            candidates.extend(variants[:1])
+        except Exception:  # noqa: BLE001
+            pass
+    if lig_smiles not in candidates:
+        candidates.append(lig_smiles)
+    return candidates
+
+
+def _try_rdkit_meeko_ligand_pdbqt(
+    ref_pdb: Path,
+    ref_pdbqt: Path,
+    lig_smiles: str,
+) -> bool:
+    if importlib.util.find_spec("rdkit") is None or importlib.util.find_spec("meeko") is None:
+        return False
+    from meeko import MoleculePreparation
+    from meeko import PDBQTWriterLegacy
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    raw_mol = Chem.MolFromPDBFile(str(ref_pdb), removeHs=True, sanitize=False)
+    if raw_mol is None:
+        return False
+    for tmpl_smi in _candidate_protonated_templates(lig_smiles):
+        tmpl = Chem.MolFromSmiles(tmpl_smi)
+        if tmpl is None:
+            continue
+        try:
+            restored = AllChem.AssignBondOrdersFromTemplate(tmpl, raw_mol)
+            mol_h = Chem.AddHs(restored, addCoords=True)
+            setup = MoleculePreparation().prepare(mol_h)[0]
+            pdbqt_str, is_ok, _ = PDBQTWriterLegacy.write_string(setup)
+            if is_ok and pdbqt_str:
+                ref_pdbqt.write_text(pdbqt_str, encoding="utf-8")
+                return True
+        except Exception:  # noqa: BLE001
+            continue
+    return False
+
+
+def _prepare_cocrystal_ligand_pdbqt(
+    ref_pdb: Path,
+    ref_pdbqt: Path,
+    lig_smiles: str | None,
+    *,
+    prep_timeout_sec: float = 120.0,
+) -> dict[str, Any]:
+    """Prepare co-crystal ligand PDBQT with restored bond orders and pH 7.4 hydrogens."""
+    method = "rdkit_meeko"
+    if lig_smiles and _try_rdkit_meeko_ligand_pdbqt(ref_pdb, ref_pdbqt, lig_smiles):
+        return {
+            "ok": True,
+            "method": method,
+            "polar_h_count": _count_pdbqt_polar_hydrogens(ref_pdbqt),
+        }
+    obabel = shutil.which("obabel")
+    if obabel is None:
+        return {"ok": False, "method": "missing_obabel", "polar_h_count": 0}
+    try:
+        proc = subprocess.run(
+            [obabel, "-ipdb", str(ref_pdb), "-opdbqt", "-O", str(ref_pdbqt), "-p", "7.4"],
+            capture_output=True, timeout=prep_timeout_sec, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "method": "obabel_ph74", "polar_h_count": 0, "error_code": "timeout"}
+    ok = proc.returncode == 0 and ref_pdbqt.is_file()
+    return {
+        "ok": ok,
+        "method": "obabel_ph74",
+        "polar_h_count": _count_pdbqt_polar_hydrogens(ref_pdbqt) if ok else 0,
+    }
 
 
 def _compute_cocrystal_redock_rmsd(
@@ -462,11 +651,14 @@ def _compute_cocrystal_redock_rmsd(
     receptor_pdbqt: Path | None,
     box: Mapping[str, float] | None,
     work_dir: Path,
+    *,
+    lig_smiles: str | None = None,
+    prep_timeout_sec: float = 120.0,
+    dock_timeout_sec: float = 180.0,
 ) -> float | None:
     """Redock extracted co-crystal ligand with Vina and return symmetry-corrected RMSD."""
     vina = shutil.which("vina")
-    obabel = shutil.which("obabel")
-    if vina is None or obabel is None or receptor_pdbqt is None or box is None:
+    if vina is None or receptor_pdbqt is None or box is None:
         return None
     lig_lines = extract_cocrystal_ligand_lines(raw_text, ligand_resname, allowed_chains)
     if not lig_lines:
@@ -475,8 +667,10 @@ def _compute_cocrystal_redock_rmsd(
     ref_pdbqt = work_dir / "cocrystal_ref.pdbqt"
     redock_pdbqt = work_dir / "cocrystal_redock.pdbqt"
     ref_pdb.write_text("\n".join([*lig_lines, "END"]) + "\n", encoding="utf-8")
-    subprocess.run([obabel, "-ipdb", str(ref_pdb), "-opdbqt", "-O", str(ref_pdbqt)], check=False)
-    if not ref_pdbqt.is_file():
+    prep = _prepare_cocrystal_ligand_pdbqt(
+        ref_pdb, ref_pdbqt, lig_smiles, prep_timeout_sec=prep_timeout_sec
+    )
+    if not prep["ok"]:
         return None
     cmd = [
         vina, "--receptor", str(receptor_pdbqt), "--ligand", str(ref_pdbqt),
@@ -486,7 +680,10 @@ def _compute_cocrystal_redock_rmsd(
         "--exhaustiveness", "8", "--num_modes", "1", "--seed", "42",
         "--out", str(redock_pdbqt),
     ]
-    proc = subprocess.run(cmd, capture_output=True, check=False)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=dock_timeout_sec, check=False)
+    except subprocess.TimeoutExpired:
+        return None
     if proc.returncode != 0 or not redock_pdbqt.is_file():
         return None
     return _symmetry_corrected_rmsd(ref_pdb, redock_pdbqt)
@@ -546,6 +743,8 @@ def _build_candidate_record(
     box: Mapping[str, float] | None,
     missing_info: Mapping[str, Any],
     zn_res: Mapping[str, Any],
+    ion_check: Mapping[str, Any],
+    buffer_dists: Mapping[str, Any],
     na_dist: Mapping[str, Any] | None,
     seqs: Mapping[str, str],
     overlap_tuple: tuple[bool, int, int, float | None],
@@ -562,6 +761,7 @@ def _build_candidate_record(
         "ambiguous_14_overlap_count": ov_14,
         "ligand_smiles_resolved": resolved,
         "zn_his_geometry_passed": bool(zn_res["passed"]),
+        "retained_ion_count_passed": bool(ion_check["passed"]),
         "redock_rmsd_angstrom": redock,
         "max_2d_ecfp4_tanimoto": max_sim,
     }
@@ -571,8 +771,9 @@ def _build_candidate_record(
     return {
         **metrics, **gates, "status": "audited", "chains": list(cand["chains"]),
         "chain_sequences": dict(seqs), "missing_atom_details": dict(missing_info),
-        "zn_check": dict(zn_res), "na_ion_distance": na_dist, "docking_box": box,
-        "clean_pdb_path": str(clean_pdb_path),
+        "zn_check": dict(zn_res), "retained_ion_check": dict(ion_check),
+        "buffer_distances_to_ligand": dict(buffer_dists), "na_ion_distance": na_dist,
+        "docking_box": box, "clean_pdb_path": str(clean_pdb_path),
         "pdbqt_path": str(pdbqt_path) if pdbqt_path else None,
     }
 
@@ -585,6 +786,7 @@ def _prepare_candidate_files(
     max_rg: float,
     task_dir: Path,
     enable_network: bool,
+    prep_timeout_sec: float = 120.0,
 ) -> dict[str, Any] | None:
     pdb_id = str(cand["pdb_id"]).upper()
     raw_pdb = task_dir / "candidates_raw" / f"{pdb_id}.pdb"
@@ -601,7 +803,9 @@ def _prepare_candidate_files(
     )
     clean_pdb = cand_dir / "receptor_clean.pdb"
     clean_pdb.write_text(clean_text, encoding="utf-8")
-    prot_pdb, pdbqt = _prepare_protonated_receptor(clean_pdb, cand_dir)
+    prot_pdb, pdbqt = _prepare_protonated_receptor(
+        clean_pdb, cand_dir, prep_timeout_sec=prep_timeout_sec
+    )
     lig_name = str(cand["ligand_resname"]).upper()
     lig_lines = extract_cocrystal_ligand_lines(raw_text, lig_name, cand["chains"])
     coords = [a["coord"] for a in _parse_pdb_atom_coords("\n".join(lig_lines))]
@@ -617,9 +821,9 @@ def _prepare_candidate_files(
         json.dumps(seqs, indent=2) + "\n", encoding="utf-8"
     )
     return {
-        "raw_text": raw_text, "cand_dir": cand_dir, "clean_pdb": clean_pdb,
-        "prot_pdb": prot_pdb, "pdbqt": pdbqt, "lig_name": lig_name,
-        "coords": coords, "box": box, "seqs": seqs,
+        "raw_text": raw_text, "clean_text": clean_text, "cand_dir": cand_dir,
+        "clean_pdb": clean_pdb, "prot_pdb": prot_pdb, "pdbqt": pdbqt,
+        "lig_name": lig_name, "coords": coords, "box": box, "seqs": seqs,
     }
 
 
@@ -635,10 +839,13 @@ def _audit_single_candidate(
     max_rg: float,
     task_dir: Path,
     enable_network: bool,
+    prep_timeout_sec: float = 120.0,
+    dock_timeout_sec: float = 180.0,
 ) -> dict[str, Any]:
     prep = _prepare_candidate_files(
         cand, receptor_cfg=receptor_cfg, quality_gates=quality_gates,
         max_rg=max_rg, task_dir=task_dir, enable_network=enable_network,
+        prep_timeout_sec=prep_timeout_sec,
     )
     if prep is None:
         return {
@@ -651,8 +858,15 @@ def _audit_single_candidate(
         pocket_cutoff_angstrom=float(quality_gates["pocket_cutoff_angstrom"]),
     ) if prep["coords"] else {"missing_pocket_heavy_atoms": 0}
     zn_res = check_zn_his_coordination_geometry(
-        prep["prot_pdb"].read_text(encoding="utf-8", errors="replace"), quality_gates=quality_gates
+        prep["prot_pdb"].read_text(encoding="utf-8", errors="replace"),
+        quality_gates=quality_gates,
+        ligand_coords=prep["coords"],
+        box=prep["box"],
     ) if task_id == "t1_mmp8" else {"passed": True, "skipped": True}
+    ion_check = check_retained_ion_counts(prep["clean_text"], receptor_cfg["retained_ions"])
+    buffer_dists = measure_removed_buffers_to_ligand(
+        prep["raw_text"], prep["coords"], receptor_cfg.get("removed_buffers", ())
+    )
     na_dist = measure_ion_distance_to_box(prep["raw_text"], "NA", prep["box"]) if (
         bool(receptor_cfg.get("measure_na_distance", False)) and prep["box"] is not None
     ) else None
@@ -661,17 +875,15 @@ def _audit_single_candidate(
     )
     overlap_tuple = _resolve_ligand_overlap_and_sim(lig_smiles, pool_27, pool_by_14, pool_smiles)
     redock = _compute_cocrystal_redock_rmsd(
-        prep["raw_text"],
-        prep["lig_name"],
-        cand["chains"],
-        prep["pdbqt"],
-        prep["box"],
-        prep["cand_dir"],
+        prep["raw_text"], prep["lig_name"], cand["chains"], prep["pdbqt"],
+        prep["box"], prep["cand_dir"], lig_smiles=lig_smiles,
+        prep_timeout_sec=prep_timeout_sec, dock_timeout_sec=dock_timeout_sec,
     )
     return _build_candidate_record(
         cand, task_id=task_id, quality_gates=quality_gates, clean_pdb_path=prep["clean_pdb"],
         pdbqt_path=prep["pdbqt"], box=prep["box"], missing_info=missing_info, zn_res=zn_res,
-        na_dist=na_dist, seqs=prep["seqs"], overlap_tuple=overlap_tuple, redock=redock,
+        ion_check=ion_check, buffer_dists=buffer_dists, na_dist=na_dist, seqs=prep["seqs"],
+        overlap_tuple=overlap_tuple, redock=redock,
     )
 
 
@@ -680,6 +892,7 @@ def export_selected_receptor(candidate_dir: Path, task_receptor_dir: Path) -> No
     task_receptor_dir.mkdir(parents=True, exist_ok=True)
     filenames = (
         "receptor_clean.pdb",
+        "receptor_protonated.pdb",
         "receptor_clean.pdbqt",
         "docking_box.json",
         "chain_sequences.json",
@@ -698,6 +911,7 @@ def prepare_and_audit_candidate_receptors(
     pool_molecules: Sequence[LabelFreeMolecule],
     receptors_root: Path,
     enable_network: bool = True,
+    runtime_cfg: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Audit candidate holo PDBs, clean via whitelist, protonate, and compute docking boxes."""
     excluded = {str(pdb).upper() for pdb in receptor_cfg["excluded_pdb_ids"]}
@@ -709,6 +923,8 @@ def prepare_and_audit_candidate_receptors(
     for mol in pool_molecules:
         pool_by_14.setdefault(mol.inchikey_14, []).append(mol)
     max_rg = _compute_pool_max_rg_if_rdkit_present(pool_smiles)
+    prep_timeout = float((runtime_cfg or {}).get("prep_timeout_sec", 120.0))
+    dock_timeout = float((runtime_cfg or {}).get("fast_subprocess_timeout_sec", 180.0))
 
     results: list[dict[str, Any]] = []
     for cand in receptor_cfg["candidates"]:
@@ -717,16 +933,10 @@ def prepare_and_audit_candidate_receptors(
             raise ValueError(f"Candidate PDB '{pdb_id}' appears in hard exclusion list.")
         results.append(
             _audit_single_candidate(
-                cand,
-                task_id=task_id,
-                receptor_cfg=receptor_cfg,
-                quality_gates=quality_gates,
-                pool_27=pool_27,
-                pool_by_14=pool_by_14,
-                pool_smiles=pool_smiles,
-                max_rg=max_rg,
-                task_dir=task_dir,
-                enable_network=enable_network,
+                cand, task_id=task_id, receptor_cfg=receptor_cfg, quality_gates=quality_gates,
+                pool_27=pool_27, pool_by_14=pool_by_14, pool_smiles=pool_smiles,
+                max_rg=max_rg, task_dir=task_dir, enable_network=enable_network,
+                prep_timeout_sec=prep_timeout, dock_timeout_sec=dock_timeout,
             )
         )
     return results

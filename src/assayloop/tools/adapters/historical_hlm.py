@@ -35,18 +35,19 @@ def _load_dev_train_smiles_and_targets(private_gt_dir: Path) -> tuple[list[str],
 def _featurize_ecfp4_and_2d(smiles_list: Sequence[str]) -> tuple[Any, list[int]]:
     import numpy as np
     from rdkit import Chem
-    from rdkit.Chem import AllChem
     from rdkit.Chem import Crippen
     from rdkit.Chem import Descriptors
     from rdkit.Chem import Lipinski
+    from rdkit.Chem import rdFingerprintGenerator
 
+    gen = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
     feats: list[np.ndarray] = []
     valid_idx: list[int] = []
     for idx, smi in enumerate(smiles_list):
         mol = Chem.MolFromSmiles(smi)
         if mol is None:
             continue
-        fp = np.asarray(AllChem.GetMorganFingerprintAsBitVect(mol, 2, nBits=2048), dtype=np.float32)
+        fp = np.asarray(gen.GetFingerprint(mol), dtype=np.float32)
         desc = np.asarray(
             [
                 float(Descriptors.MolWt(mol)), float(Crippen.MolLogP(mol)),

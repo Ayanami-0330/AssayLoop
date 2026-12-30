@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import os
 import shlex
 import shutil
@@ -20,10 +21,21 @@ from assayloop.tools.adapters.base import AdapterRunResult, ToolAdapter
 from assayloop.tools.schema import LabelFreeMolecule, ToolScoreRow
 
 
+def _resolve_batch_timeout(n_molecules: int, kwargs: Mapping[str, Any]) -> float:
+    explicit = kwargs.get("timeout_sec")
+    if explicit is not None:
+        return float(explicit)
+    runtime_cfg = kwargs.get("runtime_cfg") or {}
+    base = float(runtime_cfg.get("fast_subprocess_timeout_sec", 180.0))
+    return base * max(1, math.ceil(max(1, n_molecules) / 100))
+
+
 def _run_external_csv_predictor(
     cmd_template: str,
     molecules: Sequence[LabelFreeMolecule],
     work_dir: Path,
+    *,
+    timeout_sec: float = 180.0,
 ) -> tuple[dict[str, float], float]:
     """Run a configured external predictor CLI mapping inchikey_27,smiles -> score CSV."""
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -36,7 +48,9 @@ def _run_external_csv_predictor(
             writer.writerow({"inchikey_27": mol.inchikey_27, "smiles": mol.standardized_smiles})
     cmd_tokens = shlex.split(cmd_template.format(input=str(inp_csv), output=str(out_csv)))
     t0 = time.perf_counter()
-    proc = subprocess.run(cmd_tokens, capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        cmd_tokens, capture_output=True, text=True, timeout=timeout_sec, check=False
+    )
     elapsed = time.perf_counter() - t0
     if proc.returncode != 0 or not out_csv.is_file():
         raise RuntimeError(f"External predictor failed with code {proc.returncode}.")
@@ -73,7 +87,17 @@ class _ConfiguredSubprocessAdmetAdapter(ToolAdapter):
                 error_code="missing_dependency", diagnostics={"runner_command_env": env_key},
             )
         scratch = (work_dir or output_bundle_dir / "_scratch") / self.tool_id
-        scores, per_mol = _run_external_csv_predictor(cmd_template, molecules, scratch)
+        timeout_sec = _resolve_batch_timeout(len(molecules), kwargs)
+        try:
+            scores, per_mol = _run_external_csv_predictor(
+                cmd_template, molecules, scratch, timeout_sec=timeout_sec
+            )
+        except subprocess.TimeoutExpired:
+            return self.build_failed_result(
+                task_id=task_id, molecules=molecules, isomers_by_key=isomers_by_key,
+                error_code="timeout", tool_version=self.tool_id,
+                diagnostics={"timeout_sec": timeout_sec},
+            )
         rows = [
             ToolScoreRow(
                 inchikey_27=mol.inchikey_27, status="ok", primary_score=scores[mol.inchikey_27],
@@ -161,6 +185,8 @@ def _execute_smartcyp_cli(
     jar_path: Path,
     molecules: Sequence[LabelFreeMolecule],
     scratch: Path,
+    *,
+    timeout_sec: float = 180.0,
 ) -> tuple[dict[str, list[dict[str, str]]] | None, float]:
     scratch.mkdir(parents=True, exist_ok=True)
     smi_file = scratch / "input.smi"
@@ -174,7 +200,7 @@ def _execute_smartcyp_cli(
             java_exe, "-jar", str(jar_path), "-nohtml",
             "-outputdir", str(scratch), str(smi_file),
         ],
-        capture_output=True, text=True, check=False,
+        capture_output=True, text=True, timeout=timeout_sec, check=False,
     )
     per_mol = (time.perf_counter() - t0) / max(1, len(molecules))
     csv_hits = sorted(scratch.glob("*.csv"))
@@ -205,7 +231,17 @@ class SmartCypAdapter(ToolAdapter):
                 diagnostics={"java_found": java_exe is not None, "jar_found": jar_path.is_file()},
             )
         scratch = (work_dir or output_bundle_dir / "_scratch") / self.tool_id
-        details, per_mol = _execute_smartcyp_cli(java_exe, jar_path, molecules, scratch)
+        timeout_sec = _resolve_batch_timeout(len(molecules), kwargs)
+        try:
+            details, per_mol = _execute_smartcyp_cli(
+                java_exe, jar_path, molecules, scratch, timeout_sec=timeout_sec
+            )
+        except subprocess.TimeoutExpired:
+            return self.build_failed_result(
+                task_id=task_id, molecules=molecules, isomers_by_key=isomers_by_key,
+                error_code="timeout", tool_version="smartcyp",
+                diagnostics={"timeout_sec": timeout_sec},
+            )
         if details is None:
             return self.build_failed_result(
                 task_id=task_id, molecules=molecules, isomers_by_key=isomers_by_key,

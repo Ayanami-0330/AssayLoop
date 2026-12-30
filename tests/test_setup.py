@@ -218,7 +218,10 @@ def test_pilot_tools_config_loads_cleanly(tmp_path: Path) -> None:
     assert cfg["smoke_test"]["redundancy_sample_size"] == 100
     assert cfg["budget_and_checkpoint1"]["total_cu_warning_limit"] == 120.0
     assert cfg["budget_and_checkpoint1"]["reference_gpu_tier"] == "L4"
-    assert len(cfg["receptors"]["t1_mmp8"]["candidates"]) == 4
+    assert gates["runtime"]["prep_timeout_sec"] > 0
+    assert gates["runtime"]["fast_subprocess_timeout_sec"] > 0
+    assert gates["runtime"]["cofolding_subprocess_timeout_sec"] > 0
+    assert len(cfg["receptors"]["t1_mmp8"]["candidates"]) == 5
     assert len(cfg["receptors"]["t2_fxa"]["candidates"]) == 3
     assert len(cfg["receptors"]["t2_fxa"]["excluded_pdb_ids"]) == 22
     assert "t5_hist_hlm_lgbm" in cfg["tools"]

@@ -61,26 +61,40 @@ def _render_stereo_section(stereo_summary: Mapping[str, Any]) -> list[str]:
     return [*lines, "No molecules triggered `is_truncated == True`.", ""]
 
 
+def _format_min_buffer_dist(item: Mapping[str, Any]) -> str:
+    bufs = item.get("buffer_distances_to_ligand") or {}
+    if not bufs:
+        return "none"
+    nearest_name, nearest_info = min(
+        bufs.items(),
+        key=lambda kv: float(kv[1]["min_distance_to_ligand_angstrom"]),
+    )
+    return f"{nearest_name} {fmt_float(nearest_info['min_distance_to_ligand_angstrom'], 2)}"
+
+
 def _render_receptor_section(receptors: Mapping[str, Any]) -> list[str]:
     lines = ["## Independent Holo Receptor Comparison", ""]
     if not receptors:
         return [*lines, "Not executed in this phase.", ""]
 
     lines.append(
-        "| Task | PDB | Res (A) | R_work | R_free | Delta R | Max 2D Tanimoto | "
-        "RMSD (A) | Gate 1 | Gate 2 | Gate 3 | Status |"
+        "| Task | PDB | Res (A) | R_work | R_free | Delta R | Ions OK | Min Buf Dist (A) | "
+        "Max 2D Tanimoto | RMSD (A) | Gate 1 | Gate 2 | Gate 3 | Status |"
     )
     lines.append(
-        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: | :--- |"
+        "| :--- | :--- | ---: | ---: | ---: | ---: | :---: | :--- | ---: | ---: | "
+        ":---: | :---: | :---: | :--- |"
     )
     for task_id, entries in sorted(receptors.items()):
         for item in entries:
+            ions_ok = item.get("retained_ion_count_passed", "n/a")
             lines.append(
                 f"| `{task_id}` | `{item.get('pdb_id')}` | "
                 f"{fmt_float(item.get('resolution_angstrom'), 2)} | "
                 f"{fmt_float(item.get('r_work'), 3)} | "
                 f"{fmt_float(item.get('r_free'), 3)} | "
                 f"{fmt_float(item.get('delta_r'), 3)} | "
+                f"{ions_ok} | {_format_min_buffer_dist(item)} | "
                 f"{fmt_float(item.get('max_2d_ecfp4_tanimoto'), 3)} | "
                 f"{fmt_float(item.get('redock_rmsd_angstrom'), 2)} | "
                 f"{item.get('gate1_quality_and_metal', 'n/a')} | "

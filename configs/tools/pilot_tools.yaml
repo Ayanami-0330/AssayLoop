@@ -71,6 +71,9 @@ gates:
     reference_gpu: "Colab L4 24GB"
     fast_tool_max_sec_per_isomer: 30.0
     cofolding_max_sec_per_isomer: 90.0
+    prep_timeout_sec: 120
+    fast_subprocess_timeout_sec: 180
+    cofolding_subprocess_timeout_sec: 600
     source_type: engineering_gate
     citation: "Engineering gate aligned with Wang & Kireev (JCIM 2026) excluding hour-scale MD/ABFE"
 
@@ -117,6 +120,7 @@ receptors:
     box_min_edge_angstrom: 22.0
     zn_n_min_angstrom: 1.9
     zn_n_max_angstrom: 2.4
+    zn_non_n_max_angstrom: 2.4
     zn_h_clash_min_angstrom: 1.6
     expected_catalytic_his_count: 3
     pdb_whitelist_records:
@@ -163,7 +167,16 @@ receptors:
         r_free: 0.194
         ligand_resname: "QZK"
         chains: ["A"]
-        notes: "Highest resolution candidate; contains MES buffer."
+        notes: "Retained for audit record: catalytic ZN A:304 / HIS 207 CE1 ring-flip check."
+      - pdb_id: "5H8X"
+        resolution_angstrom: 1.30
+        r_work: 0.1951
+        r_free: 0.2172
+        ligand_resname: "5XT"
+        chains: ["A"]
+        notes: >-
+          High-resolution holo MMP-8 (1.30 A); catechol sulfonamide 5XT (altloc A, occ 0.77);
+          contains MES buffer.
       - pdb_id: "1ZP5"
         resolution_angstrom: 1.80
         r_work: 0.216

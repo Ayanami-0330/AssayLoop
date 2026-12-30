@@ -143,6 +143,7 @@ def _run_adapter_with_repro(
         "seed": int(tools_cfg["smoke_test"]["deterministic_seed"]),
         "private_gt_dir": paths.private_gt,
         "model_output_dir": out_dir / "models",
+        "runtime_cfg": tools_cfg["gates"]["runtime"],
     }
     if bool(spec["is_cofolding"]):
         extra_kw["ions"] = dict(tools_cfg["receptors"][task_id]["retained_ions"])
@@ -308,6 +309,7 @@ def _run_cpu_phase(
             quality_gates=tools_cfg["receptors"]["quality_gates"],
             pool_molecules=pools[tid], receptors_root=paths.receptors,
             enable_network=enable_network,
+            runtime_cfg=tools_cfg["gates"]["runtime"],
         )
         for tid in selected_tasks if tid in {"t1_mmp8", "t2_fxa"}
     }
@@ -412,6 +414,7 @@ def _run_and_persist_redundancy_bundle(
     extra_kw: dict[str, Any] = {
         "receptor_dir": paths.receptors / task_id,
         "seed": int(tools_cfg["smoke_test"]["deterministic_seed"]),
+        "runtime_cfg": tools_cfg["gates"]["runtime"],
     }
     if spec.get("upstream_docking_tool"):
         extra_kw["upstream_bundle_dir"] = _redundancy_bundle_dir(

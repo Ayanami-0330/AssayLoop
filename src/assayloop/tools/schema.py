@@ -298,7 +298,7 @@ def load_dev_train_inchikeys(private_gt_dir: Path | str) -> frozenset[str]:
     """Read strictly inchikey_27 values from T5 dev_train_3759.csv for isolation checks."""
     dev_path = Path(private_gt_dir) / "t5_openadmet_hlm" / "dev_train_3759.csv"
     if not dev_path.is_file():
-        return frozenset()
+        raise FileNotFoundError(f"Missing isolated T5 dev_train_3759.csv at {dev_path}")
     with dev_path.open("r", encoding="utf-8", newline="") as handle:
         reader = csv.DictReader(handle)
         if reader.fieldnames is None or "inchikey_27" not in reader.fieldnames:
