@@ -135,8 +135,12 @@ def standardize_external_smiles_batch(
         from assayloop.data.chemistry import standardize_smiles_chembl
 
         standardizer_fn = standardize_smiles_chembl
+    seen: set[str] = set()
     records: list[dict[str, Any]] = []
     for smi in smiles_list:
+        if smi in seen:
+            continue
+        seen.add(smi)
         std = standardizer_fn(smi)
         if std.inchikey_27 is None:
             continue
@@ -269,9 +273,13 @@ def _resolve_tool_snapshot_records(
     task_id: str,
     uniprot_id: str | None,
     require_target_filter: bool,
+    cache: dict[tuple[str, bool], list[dict[str, Any]] | None] | None = None,
 ) -> list[dict[str, Any]] | None:
     if not snapshot_name:
         return []
+    cache_key = (snapshot_name, require_target_filter)
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]
     smiles = load_target_filtered_snapshot_smiles(
         snapshots_dir,
         snapshot_name,
@@ -279,7 +287,10 @@ def _resolve_tool_snapshot_records(
         uniprot_id=uniprot_id,
         require_target_filter=require_target_filter,
     )
-    return None if smiles is None else standardize_external_smiles_batch(smiles)
+    records = None if smiles is None else standardize_external_smiles_batch(smiles)
+    if cache is not None:
+        cache[cache_key] = records
+    return records
 
 
 def run_task_leakage_audits(
@@ -308,6 +319,7 @@ def run_task_leakage_audits(
         else []
     )
 
+    snapshot_cache: dict[tuple[str, bool], list[dict[str, Any]] | None] = {}
     results: dict[str, dict[str, Any]] = {}
     for tool_id, cfg in sorted(tool_configs.items()):
         if task_id not in cfg["tasks"]:
@@ -319,6 +331,7 @@ def run_task_leakage_audits(
             task_id=task_id,
             uniprot_id=uniprot_id,
             require_target_filter=is_structure_task,
+            cache=snapshot_cache,
         )
         tier2_name = cfg.get("tier2_snapshot")
         tier2_records = _resolve_tool_snapshot_records(
@@ -327,6 +340,7 @@ def run_task_leakage_audits(
             task_id=task_id,
             uniprot_id=uniprot_id,
             require_target_filter=False,
+            cache=snapshot_cache,
         )
         results[tool_id] = classify_three_tier_leakage(
             task_id=task_id,

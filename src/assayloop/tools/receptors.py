@@ -425,6 +425,14 @@ def extract_cocrystal_ligand_lines(
     return select_highest_occupancy_pdb_lines(matched)
 
 
+def _strip_rigid_pdbqt_headers(pdbqt_path: Path) -> None:
+    """Keep only rigid receptor coordinate records accepted by AutoDock Vina 1.2."""
+    allowed = {"ATOM", "HETATM", "TER", "END"}
+    lines = pdbqt_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    kept = [line for line in lines if line[:6].strip() in allowed]
+    pdbqt_path.write_text("\n".join(kept) + "\n", encoding="utf-8")
+
+
 def _prepare_protonated_receptor(clean_pdb: Path, out_dir: Path) -> tuple[Path, Path | None]:
     """Protonate cleaned PDB at pH 7.4 and produce a rigid docking PDBQT via OpenBabel."""
     prot_pdb = out_dir / "receptor_protonated.pdb"
@@ -442,6 +450,8 @@ def _prepare_protonated_receptor(clean_pdb: Path, out_dir: Path) -> tuple[Path, 
         capture_output=True,
         check=False,
     )
+    if pdbqt.is_file():
+        _strip_rigid_pdbqt_headers(pdbqt)
     return (prot_pdb if prot_pdb.is_file() else clean_pdb), (pdbqt if pdbqt.is_file() else None)
 
 
