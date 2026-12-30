@@ -6,6 +6,7 @@ environments import this module cleanly.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import math
 import os
@@ -20,6 +21,7 @@ from typing import Any, Mapping, Sequence
 from assayloop.tools.adapters.base import AdapterRunResult, ToolAdapter
 from assayloop.tools.sanitizer import strip_sdf_header
 from assayloop.tools.schema import LabelFreeMolecule, ToolScoreRow
+from assayloop.tools.stereo import aggregate_isomer_outcomes
 
 _VINA_REMARK_RE = re.compile(r"REMARK VINA RESULT:\s+(-?\d+(?:\.\d+)?)")
 
@@ -76,7 +78,7 @@ def _convert_sdf_to_pdbqt(
         mol = next((m for m in Chem.SDMolSupplier(str(in_sdf), removeHs=False) if m), None)
         if mol is None:
             return False
-        setup = MoleculePreparation().prepare(mol)[0]
+        setup = MoleculePreparation(rigid_macrocycles=True).prepare(mol)[0]
         pdbqt_str, is_ok, _ = PDBQTWriterLegacy.write_string(setup)
         if not is_ok:
             return False
@@ -172,43 +174,193 @@ def _fail_outcome(error_code: str, t0: float) -> dict[str, Any]:
     return {"status": "failed", "error_code": error_code, "runtime_sec": time.perf_counter() - t0}
 
 
-class UniDockVinaAdapter(ToolAdapter):
-    """GPU-accelerated AutoDock Vina scoring via Uni-Dock with meeko PDBQT ligand prep."""
+def _build_unidock_vina_cmd(
+    exe: str,
+    receptor_pdbqt: Path,
+    box: Mapping[str, float],
+    lig_pdbqts: Sequence[Path],
+    out_dir: Path,
+    *,
+    search_mode: str,
+    exhaustiveness: int,
+    num_modes: int,
+    seed: int,
+) -> list[str]:
+    cmd = [
+        exe, "--receptor", str(receptor_pdbqt),
+        "--gpu_batch", *[str(p) for p in lig_pdbqts],
+        *_box_cli_args(box), "--scoring", "vina",
+    ]
+    if search_mode:
+        cmd.extend(["--search_mode", search_mode])
+    else:
+        cmd.extend(["--exhaustiveness", str(int(exhaustiveness))])
+    cmd.extend(["--num_modes", str(int(num_modes)), "--seed", str(seed), "--dir", str(out_dir)])
+    return cmd
 
-    def _run_one(
-        self, exe: str, receptor_pdbqt: Path, box: Mapping[str, float],
-        scratch: Path, ikey: str, smi: str, idx: int, seed: int,
-        *, prep_timeout_sec: float = 120.0, fast_timeout_sec: float = 180.0,
-    ) -> dict[str, Any]:
-        t0 = time.perf_counter()
-        lig_sdf, lig_pdbqt = scratch / f"{ikey}_{idx}.sdf", scratch / f"{ikey}_{idx}.pdbqt"
-        if not _prepare_ligand_3d_sdf(smi, lig_sdf, seed + idx):
-            return _fail_outcome("prep_failed", t0)
-        if not _convert_sdf_to_pdbqt(lig_sdf, lig_pdbqt, prep_timeout_sec=prep_timeout_sec):
-            return _fail_outcome("prep_failed", t0)
-        cmd = [
-            exe, "--receptor", str(receptor_pdbqt), "--gpu_batch", str(lig_pdbqt),
-            *_box_cli_args(box), "--scoring", "vina",
-            "--exhaustiveness", str(int(self.config.get("exhaustiveness", 8))),
-            "--num_modes", str(int(self.config.get("num_modes", 1))),
-            "--seed", str(seed), "--dir", str(scratch),
-        ]
-        try:
-            proc = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=fast_timeout_sec, check=False
+
+def _prepare_unidock_isomers(
+    molecules: Sequence[LabelFreeMolecule],
+    isomers_by_key: Mapping[str, Mapping[str, Any]],
+    scratch: Path,
+    *,
+    seed: int,
+    prep_timeout_sec: float,
+) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    prepared: list[dict[str, Any]] = []
+    outcomes: dict[str, list[dict[str, Any]]] = {}
+    for mol in molecules:
+        iso_entry = isomers_by_key.get(mol.inchikey_27, {})
+        iso_smiles = list(iso_entry.get("isomer_smiles") or [mol.standardized_smiles])
+        outcomes[mol.inchikey_27] = []
+        for idx, smi in enumerate(iso_smiles):
+            t0 = time.perf_counter()
+            lig_sdf = scratch / f"{mol.inchikey_27}_{idx}.sdf"
+            lig_pdbqt = scratch / f"{mol.inchikey_27}_{idx}.pdbqt"
+            ok_sdf = _prepare_ligand_3d_sdf(smi, lig_sdf, seed + idx)
+            ok_pqt = ok_sdf and _convert_sdf_to_pdbqt(
+                lig_sdf, lig_pdbqt, prep_timeout_sec=prep_timeout_sec
             )
-        except subprocess.TimeoutExpired:
-            return _fail_outcome("timeout", t0)
-        out_pdbqt = scratch / f"{lig_pdbqt.stem}_out.pdbqt"
-        if proc.returncode != 0 or not out_pdbqt.is_file():
-            return _fail_outcome("docking_failed", t0)
+            dt = time.perf_counter() - t0
+            if not ok_pqt:
+                failed = _fail_outcome("prep_failed", t0)
+                failed["runtime_sec"] = dt
+                failed["isomer_index"] = idx
+                outcomes[mol.inchikey_27].append(failed)
+                continue
+            prepared.append({
+                "ikey": mol.inchikey_27,
+                "idx": idx,
+                "smi": smi,
+                "pdbqt": lig_pdbqt,
+                "prep_sec": dt,
+            })
+    return prepared, outcomes
+
+
+def _record_unidock_chunk_result(
+    chunk: Sequence[Mapping[str, Any]],
+    returncode: int,
+    scratch: Path,
+    gpu_sec_per_item: float,
+    outcomes: dict[str, list[dict[str, Any]]],
+    positive_scores: list[dict[str, Any]],
+) -> None:
+    for item in chunk:
+        ikey = str(item["ikey"])
+        idx = int(item["idx"])
+        total_sec = float(item["prep_sec"]) + gpu_sec_per_item
+        out_pdbqt = scratch / f"{Path(item['pdbqt']).stem}_out.pdbqt"
+        if returncode != 0 or not out_pdbqt.is_file():
+            outcomes[ikey].append({
+                "status": "failed", "error_code": "docking_failed",
+                "runtime_sec": total_sec, "isomer_index": idx,
+            })
+            continue
         score = _parse_vina_pdbqt_score(out_pdbqt)
-        return {
-            "status": "ok" if score is not None else "failed",
-            "error_code": "" if score is not None else "invalid_output",
-            "score": score, "pose_path": str(out_pdbqt),
-            "runtime_sec": time.perf_counter() - t0,
-        }
+        if score is None or not math.isfinite(score):
+            outcomes[ikey].append({
+                "status": "failed", "error_code": "invalid_output",
+                "runtime_sec": total_sec, "isomer_index": idx,
+            })
+            continue
+        if score > 0.0:
+            positive_scores.append({"inchikey_27": ikey, "isomer_index": idx, "score": score})
+        outcomes[ikey].append({
+            "status": "ok", "error_code": "", "score": score,
+            "pose_path": str(out_pdbqt), "runtime_sec": total_sec, "isomer_index": idx,
+        })
+
+
+def _run_unidock_batch_chunk(
+    exe: str,
+    rec_pdbqt: Path,
+    box: Mapping[str, float],
+    chunk: Sequence[Mapping[str, Any]],
+    scratch: Path,
+    *,
+    search_mode: str,
+    exhaustiveness: int,
+    num_modes: int,
+    seed: int,
+    fast_timeout_sec: float,
+    outcomes: dict[str, list[dict[str, Any]]],
+    positive_scores: list[dict[str, Any]],
+) -> None:
+    cmd = _build_unidock_vina_cmd(
+        exe, rec_pdbqt, box, [Path(item["pdbqt"]) for item in chunk], scratch,
+        search_mode=search_mode, exhaustiveness=exhaustiveness,
+        num_modes=num_modes, seed=seed,
+    )
+    batch_timeout = fast_timeout_sec * max(1, math.ceil(len(chunk) / 20))
+    t0 = time.perf_counter()
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=batch_timeout, check=False
+        )
+    except subprocess.TimeoutExpired:
+        per_item = (time.perf_counter() - t0) / max(1, len(chunk))
+        for item in chunk:
+            outcomes[str(item["ikey"])].append({
+                "status": "failed", "error_code": "timeout",
+                "runtime_sec": float(item["prep_sec"]) + per_item,
+                "isomer_index": int(item["idx"]),
+            })
+        return
+    per_item = (time.perf_counter() - t0) / max(1, len(chunk))
+    _record_unidock_chunk_result(
+        chunk, proc.returncode, scratch, per_item, outcomes, positive_scores
+    )
+
+
+def _assemble_unidock_rows(
+    adapter: ToolAdapter,
+    molecules: Sequence[LabelFreeMolecule],
+    isomers_by_key: Mapping[str, Mapping[str, Any]],
+    outcomes_by_key: Mapping[str, list[dict[str, Any]]],
+    poses_dir: Path,
+    prep_timeout_sec: float,
+) -> list[ToolScoreRow]:
+    rows: list[ToolScoreRow] = []
+    for mol in molecules:
+        iso_entry = isomers_by_key.get(mol.inchikey_27, {})
+        iso_smiles = list(iso_entry.get("isomer_smiles") or [mol.standardized_smiles])
+        n_enum = int(iso_entry.get("n_isomers_kept", len(iso_smiles)))
+        is_trunc = bool(iso_entry.get("is_truncated", False))
+        outcomes = outcomes_by_key.get(mol.inchikey_27, [])
+        agg = aggregate_isomer_outcomes(
+            outcomes, score_direction=adapter.score_direction,
+            n_isomers_enumerated=n_enum, is_truncated=is_trunc,
+        )
+        if agg["status"] != "ok":
+            rows.append(adapter.build_failed_row(
+                mol, error_code=str(agg["error_code"]), n_enumerated=n_enum,
+                is_truncated=is_trunc, runtime_sec=float(agg["runtime_sec"]),
+            ))
+            continue
+        pose_ok = _convert_pose_to_sanitized_sdf(
+            Path(str(agg["winning_pose_path"])), poses_dir / f"{mol.inchikey_27}.sdf",
+            mol.inchikey_27, prep_timeout_sec=prep_timeout_sec,
+        )
+        if not pose_ok:
+            rows.append(adapter.build_failed_row(
+                mol, error_code="invalid_output", n_enumerated=n_enum,
+                is_truncated=is_trunc, runtime_sec=float(agg["runtime_sec"]),
+            ))
+            continue
+        score = agg["primary_score"]
+        rows.append(ToolScoreRow(
+            inchikey_27=mol.inchikey_27, status="ok", primary_score=score,
+            mean_score=agg["mean_score"], n_isomers_enumerated=n_enum,
+            n_isomers_succeeded=int(agg["n_isomers_succeeded"]), is_truncated=is_trunc,
+            runtime_sec=float(agg["runtime_sec"]), error_code="",
+            extra_metrics={"positive_energy_flag": bool(score is not None and score > 0.0)},
+        ))
+    return rows
+
+
+class UniDockVinaAdapter(ToolAdapter):
+    """GPU-batched AutoDock Vina scoring via Uni-Dock with rigid-macrocycle meeko PDBQT prep."""
 
     def run_molecules(
         self, *, task_id: str, molecules: Sequence[LabelFreeMolecule],
@@ -234,25 +386,33 @@ class UniDockVinaAdapter(ToolAdapter):
         poses_dir.mkdir(parents=True, exist_ok=True)
         scratch = (work_dir or output_bundle_dir / "_scratch") / self.tool_id
         scratch.mkdir(parents=True, exist_ok=True)
-        rows = [
-            self.run_isomer_loop(
-                mol=mol, iso_entry=isomers_by_key.get(mol.inchikey_27, {}),
-                score_one_isomer=lambda s, i, m=mol: self._run_one(
-                    exe, rec_pdbqt, box, scratch, m.inchikey_27, s, i, seed,
-                    prep_timeout_sec=prep_timeout, fast_timeout_sec=fast_timeout,
-                ),
-                finalize_winner=lambda w, _s, m=mol: (
-                    _convert_pose_to_sanitized_sdf(
-                        Path(str(w["pose_path"])), poses_dir / f"{m.inchikey_27}.sdf",
-                        m.inchikey_27, prep_timeout_sec=prep_timeout,
-                    ), {},
-                ),
+        prepared, outcomes = _prepare_unidock_isomers(
+            molecules, isomers_by_key, scratch, seed=seed, prep_timeout_sec=prep_timeout
+        )
+        search_mode = str(self.config.get("search_mode", "")).strip()
+        chunk_size = max(1, int(self.config.get("gpu_batch_chunk_size", 150)))
+        exhaustiveness = int(self.config.get("exhaustiveness", 8))
+        num_modes = int(self.config.get("num_modes", 1))
+        positive_scores: list[dict[str, Any]] = []
+        for start in range(0, len(prepared), chunk_size):
+            _run_unidock_batch_chunk(
+                exe, rec_pdbqt, box, prepared[start:start + chunk_size], scratch,
+                search_mode=search_mode, exhaustiveness=exhaustiveness,
+                num_modes=num_modes, seed=seed, fast_timeout_sec=fast_timeout,
+                outcomes=outcomes, positive_scores=positive_scores,
             )
-            for mol in molecules
-        ]
+        rows = _assemble_unidock_rows(
+            self, molecules, isomers_by_key, outcomes, poses_dir, prep_timeout
+        )
         return AdapterRunResult(
             task_id=task_id, tool_id=self.tool_id, tool_version="unidock_vina", rows=rows,
             pose_format=self.pose_format, require_primary_score=self.require_primary_score,
+            diagnostics={
+                "search_mode": search_mode or "explicit_exhaustiveness",
+                "chunk_size": chunk_size,
+                "positive_energy_count": len(positive_scores),
+                "positive_energy_scores": positive_scores,
+            },
         )
 
 
@@ -350,11 +510,98 @@ class GninaAdapter(ToolAdapter):
         )
 
 
+def _resolve_ad4_backend(preferred: str = "auto") -> tuple[str | None, str | None]:
+    exe = shutil.which("vina")
+    has_python = importlib.util.find_spec("vina") is not None
+    if preferred == "cli":
+        return ("cli", exe) if exe else (None, None)
+    if preferred == "python_vina":
+        return ("python_vina", "vina") if has_python else (None, None)
+    if exe:
+        return "cli", exe
+    if has_python:
+        return "python_vina", "vina"
+    return None, None
+
+
+def _dock_ad4_via_cli(
+    exe: str,
+    maps_prefix: Path,
+    lig_pdbqt: Path,
+    out_pdbqt: Path,
+    *,
+    exhaustiveness: int,
+    num_modes: int,
+    seed: int,
+    fast_timeout_sec: float,
+    t0: float,
+) -> dict[str, Any]:
+    cmd = [
+        exe, "--ligand", str(lig_pdbqt), "--maps", str(maps_prefix),
+        "--scoring", "ad4", "--out", str(out_pdbqt),
+        "--exhaustiveness", str(exhaustiveness),
+        "--num_modes", str(num_modes), "--seed", str(seed),
+    ]
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=fast_timeout_sec, check=False
+        )
+    except subprocess.TimeoutExpired:
+        return _fail_outcome("timeout", t0)
+    if proc.returncode != 0 or not out_pdbqt.is_file():
+        return _fail_outcome("docking_failed", t0)
+    score = _parse_vina_pdbqt_score(out_pdbqt)
+    valid = score is not None and math.isfinite(score)
+    return {
+        "status": "ok" if valid else "failed",
+        "error_code": "" if valid else "invalid_output",
+        "score": score if valid else None,
+        "pose_path": str(out_pdbqt),
+        "runtime_sec": time.perf_counter() - t0,
+    }
+
+
+def _dock_ad4_via_python(
+    maps_prefix: Path,
+    lig_pdbqt: Path,
+    out_pdbqt: Path,
+    *,
+    exhaustiveness: int,
+    num_modes: int,
+    seed: int,
+    t0: float,
+) -> dict[str, Any]:
+    try:
+        from vina import Vina
+
+        engine = Vina(sf_name="ad4", seed=seed, verbosity=0)
+        engine.load_maps(str(maps_prefix))
+        engine.set_ligand_from_file(str(lig_pdbqt))
+        engine.dock(exhaustiveness=exhaustiveness, n_poses=num_modes)
+        engine.write_poses(str(out_pdbqt), n_poses=num_modes, overwrite=True)
+        score = _parse_vina_pdbqt_score(out_pdbqt) if out_pdbqt.is_file() else None
+        if score is None:
+            energies = engine.energies(n_poses=1)
+            score = float(energies[0][0]) if len(energies) else None
+    except Exception:
+        return _fail_outcome("docking_failed", t0)
+    if not out_pdbqt.is_file():
+        return _fail_outcome("docking_failed", t0)
+    valid = score is not None and math.isfinite(score)
+    return {
+        "status": "ok" if valid else "failed",
+        "error_code": "" if valid else "invalid_output",
+        "score": score if valid else None,
+        "pose_path": str(out_pdbqt),
+        "runtime_sec": time.perf_counter() - t0,
+    }
+
+
 class AutoDock4Adapter(ToolAdapter):
-    """AutoDock Vina 1.2 (--scoring ad4 --maps) adapter supporting AD4 and AutoDock4Zn (TZ)."""
+    """AutoDock Vina 1.2 (--scoring ad4 --maps) adapter via CLI or vina Python package."""
 
     def _run_one(
-        self, exe: str, maps_prefix: Path, scratch: Path,
+        self, backend_kind: str, backend_ref: str, maps_prefix: Path, scratch: Path,
         ikey: str, smi: str, idx: int, seed: int,
         *, prep_timeout_sec: float = 120.0, fast_timeout_sec: float = 180.0,
     ) -> dict[str, Any]:
@@ -365,27 +612,18 @@ class AutoDock4Adapter(ToolAdapter):
             return _fail_outcome("prep_failed", t0)
         if not _convert_sdf_to_pdbqt(lig_sdf, lig_pdbqt, prep_timeout_sec=prep_timeout_sec):
             return _fail_outcome("prep_failed", t0)
-        cmd = [
-            exe, "--ligand", str(lig_pdbqt), "--maps", str(maps_prefix),
-            "--scoring", "ad4", "--out", str(out_pdbqt),
-            "--exhaustiveness", str(int(self.config.get("exhaustiveness", 8))),
-            "--num_modes", str(int(self.config.get("num_modes", 1))), "--seed", str(seed),
-        ]
-        try:
-            proc = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=fast_timeout_sec, check=False
+        exhaustiveness = int(self.config.get("exhaustiveness", 8))
+        num_modes = int(self.config.get("num_modes", 1))
+        if backend_kind == "cli":
+            return _dock_ad4_via_cli(
+                backend_ref, maps_prefix, lig_pdbqt, out_pdbqt,
+                exhaustiveness=exhaustiveness, num_modes=num_modes, seed=seed,
+                fast_timeout_sec=fast_timeout_sec, t0=t0,
             )
-        except subprocess.TimeoutExpired:
-            return _fail_outcome("timeout", t0)
-        if proc.returncode != 0 or not out_pdbqt.is_file():
-            return _fail_outcome("docking_failed", t0)
-        score = _parse_vina_pdbqt_score(out_pdbqt)
-        return {
-            "status": "ok" if score is not None else "failed",
-            "error_code": "" if score is not None else "invalid_output",
-            "score": score, "pose_path": str(out_pdbqt),
-            "runtime_sec": time.perf_counter() - t0,
-        }
+        return _dock_ad4_via_python(
+            maps_prefix, lig_pdbqt, out_pdbqt,
+            exhaustiveness=exhaustiveness, num_modes=num_modes, seed=seed, t0=t0,
+        )
 
     def run_molecules(
         self, *, task_id: str, molecules: Sequence[LabelFreeMolecule],
@@ -393,17 +631,20 @@ class AutoDock4Adapter(ToolAdapter):
         receptor_dir: Path | None = None, seed: int = 42,
         work_dir: Path | None = None, **kwargs: Any,
     ) -> AdapterRunResult:
-        exe = shutil.which("vina")
-        if exe is None:
+        preferred = str(kwargs.get("backend") or self.config.get("backend", "auto")).strip()
+        backend_kind, backend_ref = _resolve_ad4_backend(preferred)
+        if backend_kind is None or backend_ref is None:
             return self.build_failed_result(
                 task_id=task_id, molecules=molecules, isomers_by_key=isomers_by_key,
-                error_code="missing_dependency", diagnostics={"binary": "vina"},
+                error_code="missing_dependency",
+                diagnostics={"binary": "vina", "python_package": "vina", "backend": preferred},
             )
         maps_dir = (receptor_dir / f"{self.tool_id}_maps") if receptor_dir else None
         if maps_dir is None or not maps_dir.is_dir():
             return self.build_failed_result(
                 task_id=task_id, molecules=molecules, isomers_by_key=isomers_by_key,
                 error_code="prep_failed", tool_version=f"vina12_{self.tool_id}",
+                diagnostics={"backend": backend_kind},
             )
         prep_timeout, fast_timeout = _resolve_timeouts(kwargs)
         prefix = maps_dir / ("receptor_tz" if self.tool_id == "autodock4zn" else "receptor")
@@ -415,7 +656,7 @@ class AutoDock4Adapter(ToolAdapter):
             self.run_isomer_loop(
                 mol=mol, iso_entry=isomers_by_key.get(mol.inchikey_27, {}),
                 score_one_isomer=lambda s, i, m=mol: self._run_one(
-                    exe, prefix, scratch, m.inchikey_27, s, i, seed,
+                    backend_kind, backend_ref, prefix, scratch, m.inchikey_27, s, i, seed,
                     prep_timeout_sec=prep_timeout, fast_timeout_sec=fast_timeout,
                 ),
                 finalize_winner=lambda w, _s, m=mol: (
@@ -431,6 +672,7 @@ class AutoDock4Adapter(ToolAdapter):
             task_id=task_id, tool_id=self.tool_id, tool_version=f"vina12_{self.tool_id}",
             rows=rows, pose_format=self.pose_format,
             require_primary_score=self.require_primary_score,
+            diagnostics={"backend": backend_kind},
         )
 
 

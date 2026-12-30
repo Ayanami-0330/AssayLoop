@@ -101,7 +101,7 @@ budget_and_checkpoint1:
   gpu_hourly_cu_rates:
     cpu: 0.07
     T4: 1.17
-    L4: 2.00
+    L4: 2.73
     A100: 7.00
   boltz2_sampling:
     seeds: 1
@@ -325,6 +325,7 @@ tools:
     primary_score_unit: "kcal/mol"
     pose_format: "sdf"
     exhaustiveness: 8
+    gpu_batch_chunk_size: 150
     num_modes: 1
     direct_label_snapshot: null
     tier2_snapshot: null
@@ -367,6 +368,7 @@ tools:
     pose_format: "boltz2_cif_and_sdf"
     write_full_pae: true
     diffusion_samples: 1
+    batch_size: 10
     direct_label_snapshot: null
     tier2_snapshot: "pdb_le_2023_06_01"
     citation: "Passaro et al. (2025); Runs N' Poses (NSMB 2026, Fig. 6e-f)"
@@ -387,6 +389,7 @@ tools:
     pose_format: "boltz2_cif_and_sdf"
     write_full_pae: true
     diffusion_samples: 1
+    batch_size: 5
     direct_label_snapshot: "chembl34_bindingdb_worst_case"
     tier2_snapshot: "pdb_le_2023_06_01"
     citation: "Passaro et al. (2025); conservative worst-case ChEMBL v34 + BindingDB audit"

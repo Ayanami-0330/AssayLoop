@@ -511,7 +511,8 @@ def test_leakage_target_isolation_and_boltz2_helpers(tmp_path: Path) -> None:
          "complex_pde": 0.4, "complex_ipde": 0.9},
         protein_chain_indices=p_idx, ligand_chain_index=l_idx,
     )
-    assert conf["pair_chains_iptm_l2p"] == pytest.approx(0.7)
+    assert conf["pair_chains_iptm_l2p"] == pytest.approx(0.8)
+    assert conf["pair_chains_iptm_p2l"] == pytest.approx(0.5)
     assert conf["complex_ipde"] == pytest.approx(0.9)
     assert "pae_interaction" not in conf
     pdb_blk = format_ligand_pdb_block(
@@ -1155,3 +1156,482 @@ def test_standardize_external_smiles_batch_deduplicates_exact_smiles() -> None:
         "KEYA0000000000-UHFFFAOYSA-N",
         "KEYB0000000000-UHFFFAOYSA-N",
     ]
+
+
+def test_gpu_configs_and_rigid_macrocycle_source_checks() -> None:
+    import yaml
+
+    repo_root = get_repo_root()
+    cfg = load_pilot_tools()
+    assert cfg["budget_and_checkpoint1"]["gpu_hourly_cu_rates"]["L4"] == pytest.approx(2.73)
+    ud_cfg = cfg["tools"]["unidock_vina"]
+    assert ud_cfg["exhaustiveness"] == 8
+    assert "search_mode" not in ud_cfg
+    assert int(ud_cfg["gpu_batch_chunk_size"]) == 150
+    assert cfg["tools"]["boltz2_conf"]["batch_size"] == 10
+    assert cfg["tools"]["boltz2_aff"]["batch_size"] == 5
+
+    envs_dir = repo_root / "configs" / "envs" / "tools"
+    gnina_env = yaml.safe_load((envs_dir / "gnina_gpu.yaml").read_text(encoding="utf-8"))
+    for lib_name in (
+        "libcudart.so.12",
+        "libcufft.so.11",
+        "libcublas.so.12",
+        "libcublasLt.so.12",
+        "libcusolver.so.11",
+        "libnvToolsExt.so.1",
+    ):
+        assert lib_name in gnina_env["required_cuda12_libraries"]
+    assert "environment_variables" not in gnina_env
+    ld_paths = gnina_env["ld_library_paths"]
+    assert isinstance(ld_paths, list) and len(ld_paths) == 6
+    assert all(isinstance(p, str) and p and not any(ch.isspace() for ch in p) for p in ld_paths)
+    joined_ld = ":".join(ld_paths)
+    for sub in ("cuda_runtime", "cublas", "cufft", "cusolver", "nvtx"):
+        assert f"nvidia/{sub}/lib" in joined_ld
+    assert "/opt/envs/gnina_gpu/lib" in ld_paths
+
+    expected_shas = {
+        "unidock_gpu.yaml": {
+            "unidock_binary": "ec1e0fbf1f20a213489fabebdba3eba3b10a3dca6c7b35ef30454f262b7c4cbe",
+        },
+        "gnina_gpu.yaml": {
+            "gnina_1_3_binary": "c7e40b0258ff55941b0a0716d28ec9661b2917d809a04bcbab20c20a13b4beb9",
+        },
+        "boltz2_gpu.yaml": {
+            "boltz2_conf_ckpt": "090e82ac8c92f5e943fa1b39e7410a44027bea7243c0bbb3caa67a77fc1428e1",
+            "boltz2_aff_ckpt": "dcc5cd3722b1c9eaa34267e4ae32f55cbbf1963f4c19319381ccfa30fdd2ca9e",
+        },
+    }
+    for fname, name_map in expected_shas.items():
+        raw_txt = (envs_dir / fname).read_text(encoding="utf-8")
+        assert "TBD_PIN_ON_FIRST_COLAB_RUN" not in raw_txt
+        parsed = yaml.safe_load(raw_txt)
+        actual = {a["name"]: a["sha256"] for a in parsed["artifacts"]}
+        assert actual == name_map
+        for digest in actual.values():
+            assert len(digest) == 64 and all(ch in "0123456789abcdef" for ch in digest)
+
+    boltz_env = yaml.safe_load((envs_dir / "boltz2_gpu.yaml").read_text(encoding="utf-8"))
+    joined_boltz = " ".join(boltz_env["install_commands"])
+    for pkg in (
+        "torch==2.15.0",
+        "boltz==2.2.1",
+        "cuequivariance-ops-cu13==0.14.1",
+        "cuequivariance-ops-torch-cu13==0.14.1",
+        "cuequivariance-torch==0.14.1",
+    ):
+        assert pkg in joined_boltz
+    assert "boltz[cuda]" not in joined_boltz
+
+    docking_src = (
+        repo_root / "src" / "assayloop" / "tools" / "adapters" / "docking.py"
+    ).read_text(encoding="utf-8")
+    receptors_src = (
+        repo_root / "src" / "assayloop" / "tools" / "receptors.py"
+    ).read_text(encoding="utf-8")
+    assert "MoleculePreparation(rigid_macrocycles=True)" in docking_src
+    assert "MoleculePreparation()" not in docking_src
+    assert "MoleculePreparation(rigid_macrocycles=True)" in receptors_src
+    assert "MoleculePreparation()" not in receptors_src
+
+
+def test_unidock_batched_command_failures_and_positive_energy_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import assayloop.tools.adapters.docking as docking_mod
+
+    cfg = load_pilot_tools()
+    mols = [
+        _sample_mol("IK000000000001-UHFFFAOYSA-N"),
+        _sample_mol("IK000000000002-UHFFFAOYSA-N"),
+        _sample_mol("IK000000000003-UHFFFAOYSA-N"),
+    ]
+    captured_cmds: list[list[str]] = []
+
+    class _FakeProc:
+        returncode = 0
+
+    def _fake_run(cmd: list[str], **_kw: Any) -> _FakeProc:
+        captured_cmds.append(cmd)
+        out_dir = Path(cmd[cmd.index("--dir") + 1])
+        (out_dir / "IK000000000001-UHFFFAOYSA-N_0_out.pdbqt").write_text(
+            "REMARK VINA RESULT:   -9.450      0.000      0.000\n", encoding="utf-8"
+        )
+        (out_dir / "IK000000000002-UHFFFAOYSA-N_0_out.pdbqt").write_text(
+            "REMARK VINA RESULT:   12.300      0.000      0.000\n", encoding="utf-8"
+        )
+        return _FakeProc()
+
+    monkeypatch.setattr(docking_mod.shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr(docking_mod, "_prepare_ligand_3d_sdf", lambda *_a: True)
+    monkeypatch.setattr(docking_mod, "_convert_sdf_to_pdbqt", lambda *_a, **_kw: True)
+    monkeypatch.setattr(docking_mod, "_convert_pose_to_sanitized_sdf", lambda *_a, **_kw: True)
+    monkeypatch.setattr(docking_mod.subprocess, "run", _fake_run)
+
+    rec_dir = tmp_path / "rec"
+    rec_dir.mkdir()
+    (rec_dir / "receptor_clean.pdbqt").write_text("ATOM\n", encoding="utf-8")
+    (rec_dir / "docking_box.json").write_text(
+        json.dumps({"center_x": 0, "center_y": 0, "center_z": 0,
+                    "size_x": 22, "size_y": 22, "size_z": 22}),
+        encoding="utf-8",
+    )
+    res = build_tool_adapter("unidock_vina", cfg["tools"]["unidock_vina"]).run_molecules(
+        task_id="t1_mmp8", molecules=mols, isomers_by_key={},
+        output_bundle_dir=tmp_path / "out", receptor_dir=rec_dir,
+        runtime_cfg=cfg["gates"]["runtime"],
+    )
+    assert len(captured_cmds) == 1
+    cmd = captured_cmds[0]
+    assert "--gpu_batch" in cmd and "--exhaustiveness" in cmd and "8" in cmd
+    assert "--search_mode" not in cmd and "--max_step" not in cmd
+    mode_cmd = docking_mod._build_unidock_vina_cmd(
+        "/bin/unidock", rec_dir / "receptor_clean.pdbqt",
+        {"center_x": 0, "center_y": 0, "center_z": 0, "size_x": 22, "size_y": 22, "size_z": 22},
+        [rec_dir / "lig.pdbqt"], tmp_path / "mode_out",
+        search_mode="balance", exhaustiveness=8, num_modes=1, seed=42,
+    )
+    assert "--search_mode" in mode_cmd and "balance" in mode_cmd
+    assert "--exhaustiveness" not in mode_cmd and "--max_step" not in mode_cmd
+    by_key = {row.inchikey_27: row for row in res.rows}
+    assert by_key["IK000000000001-UHFFFAOYSA-N"].status == "ok"
+    assert by_key["IK000000000001-UHFFFAOYSA-N"].primary_score == pytest.approx(-9.45)
+    assert by_key["IK000000000002-UHFFFAOYSA-N"].status == "ok"
+    assert by_key["IK000000000002-UHFFFAOYSA-N"].primary_score == pytest.approx(12.3)
+    assert by_key["IK000000000002-UHFFFAOYSA-N"].extra_metrics["positive_energy_flag"] is True
+    assert by_key["IK000000000003-UHFFFAOYSA-N"].status == "failed"
+    assert by_key["IK000000000003-UHFFFAOYSA-N"].error_code == "docking_failed"
+    assert res.diagnostics["positive_energy_count"] == 1
+
+
+def test_boltz2_per_chain_iptm_breakdown(tmp_path: Path) -> None:
+    from assayloop.tools.adapters.boltz2 import _parse_boltz_outputs
+
+    out_sub = tmp_path / "boltz_t2"
+    out_sub.mkdir()
+    (out_sub / "pred.cif").write_text(
+        "loop_\n_atom_site.group_PDB\n_atom_site.auth_asym_id\n"
+        "ATOM A\nATOM L\nHETATM LIG\n",
+        encoding="utf-8",
+    )
+    (out_sub / "confidence_pred.json").write_text(
+        json.dumps({
+            "pair_chains_iptm": {
+                "2": {"0": 0.82, "1": 0.44},
+                "0": {"2": 0.61},
+                "1": {"2": 0.31},
+            },
+            "ligand_iptm": 0.77,
+        }),
+        encoding="utf-8",
+    )
+    parsed = _parse_boltz_outputs(out_sub, ["A", "L"], predict_affinity=False, elapsed=2.0)
+    assert parsed["status"] == "ok"
+    assert parsed["score"] == pytest.approx(0.82)
+    assert parsed["extra_metrics"]["pair_chains_iptm_p2l"] == pytest.approx(0.61)
+    by_chain = json.loads(parsed["extra_metrics"]["pair_chains_iptm_by_chain"])
+    assert by_chain == {"A": {"l2p": 0.82, "p2l": 0.61}, "L": {"l2p": 0.44, "p2l": 0.31}}
+
+
+def _write_fake_boltz_stem_pred(
+    pred_dir: Path,
+    stem: str,
+    *,
+    l2p: float,
+    p2l: float = 0.71,
+    ligand_iptm: float = 0.91,
+    complex_plddt: float = 0.93,
+    aff_val: float | None = None,
+    aff_prob: float | None = None,
+) -> Path:
+    pred_dir.mkdir(parents=True, exist_ok=True)
+    (pred_dir / f"{stem}_model_0.cif").write_text(
+        "loop_\n_atom_site.group_PDB\n_atom_site.auth_asym_id\nATOM A\nHETATM LIG\n",
+        encoding="utf-8",
+    )
+    (pred_dir / f"confidence_{stem}_model_0.json").write_text(
+        json.dumps({
+            "pair_chains_iptm": {"1": {"0": l2p}, "0": {"1": p2l}},
+            "ligand_iptm": ligand_iptm,
+            "complex_plddt": complex_plddt,
+            "complex_iplddt": complex_plddt,
+            "complex_pde": 0.31,
+            "complex_ipde": 0.35,
+        }),
+        encoding="utf-8",
+    )
+    if aff_val is not None:
+        (pred_dir / f"affinity_{stem}.json").write_text(
+            json.dumps({
+                "affinity_pred_value": aff_val,
+                "affinity_probability_binary": aff_prob,
+            }),
+            encoding="utf-8",
+        )
+    return pred_dir
+
+
+def test_boltz2_directory_batching_checkpoint_resume_and_partial_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import assayloop.tools.adapters.boltz2 as boltz_mod
+
+    cfg = load_pilot_tools()
+    mol_b = _sample_mol("BBBBBBBBBBBBBB-UHFFFAOYSA-N")
+    mol_a = _sample_mol("AAAAAAAAAAAAAA-UHFFFAOYSA-N")
+    isomers = {
+        mol_a.inchikey_27: {
+            "isomer_smiles": ["CCO", "CCN"], "n_isomers_kept": 2, "is_truncated": False
+        },
+        mol_b.inchikey_27: {"isomer_smiles": ["CCC"], "n_isomers_kept": 1, "is_truncated": False},
+    }
+    rec_dir = tmp_path / "rec"
+    rec_dir.mkdir()
+    (rec_dir / "chain_sequences.json").write_text(json.dumps({"A": "AAA"}), encoding="utf-8")
+    submitted_batches: list[list[str]] = []
+    call_idx = {"n": 0}
+
+    class _FakeProc:
+        returncode = 0
+
+    def _fake_run(cmd: list[str], **_kw: Any) -> _FakeProc:
+        in_dir = Path(cmd[cmd.index("predict") + 1])
+        out_dir = Path(cmd[cmd.index("--out_dir") + 1])
+        stems = sorted(p.stem for p in in_dir.glob("*.yaml"))
+        submitted_batches.append(stems)
+        call_idx["n"] += 1
+        scores = {
+            f"{mol_a.inchikey_27}__00": 0.81,
+            f"{mol_a.inchikey_27}__01": 0.94,
+            f"{mol_b.inchikey_27}__00": 0.88,
+        }
+        for stem in stems:
+            # Omit mol_b on pass 1 to verify explicit partial-failure reporting and resume.
+            if call_idx["n"] == 1 and stem == f"{mol_b.inchikey_27}__00":
+                continue
+            _write_fake_boltz_stem_pred(
+                out_dir / f"boltz_results_{in_dir.name}" / "predictions" / stem,
+                stem, l2p=scores[stem],
+            )
+        return _FakeProc()
+
+    monkeypatch.setattr(boltz_mod.shutil, "which", lambda _name: "/bin/boltz")
+    monkeypatch.setattr(boltz_mod.subprocess, "run", _fake_run)
+    monkeypatch.setattr(
+        boltz_mod, "extract_bond_order_restored_ligand_sdf",
+        lambda _cif, _smi, dst, _ik: (dst.write_text("M  END\n$$$$\n", encoding="utf-8") or True),
+    )
+
+    ckpt_path = tmp_path / "work" / "checkpoint.json"
+    adapter = build_tool_adapter("boltz2_conf", cfg["tools"]["boltz2_conf"])
+    res1 = adapter.run_molecules(
+        task_id="t1_mmp8", molecules=[mol_b, mol_a], isomers_by_key=isomers,
+        output_bundle_dir=tmp_path / "out1", receptor_dir=rec_dir,
+        work_dir=tmp_path / "work", checkpoint_path=ckpt_path, batch_size=3,
+    )
+    assert submitted_batches == [[
+        f"{mol_a.inchikey_27}__00",
+        f"{mol_a.inchikey_27}__01",
+        f"{mol_b.inchikey_27}__00",
+    ]]
+    assert ckpt_path.is_file()
+    ckpt_data = json.loads(ckpt_path.read_text(encoding="utf-8"))
+    assert ckpt_data["tool_id"] == "boltz2_conf" and ckpt_data["seed"] == 42
+    for stem in (f"{mol_a.inchikey_27}__00", f"{mol_a.inchikey_27}__01"):
+        entry = ckpt_data["completed"][stem]
+        assert "predictions" in entry["prediction_dir"]
+        assert "chunk_0000_out" not in entry["prediction_dir"]
+        assert "predictions" in entry["pose_path"]
+        assert "chunk_0000_out" not in entry["pose_path"]
+    by_key1 = {r.inchikey_27: r for r in res1.rows}
+    assert by_key1[mol_a.inchikey_27].status == "ok"
+    assert by_key1[mol_a.inchikey_27].primary_score == pytest.approx(0.94)
+    assert by_key1[mol_b.inchikey_27].status == "failed"
+    assert by_key1[mol_b.inchikey_27].error_code == "cofolding_failed"
+
+    # Resume in the exact same work_dir so chunk_0000_out is deleted and overwritten.
+    res2 = adapter.run_molecules(
+        task_id="t1_mmp8", molecules=[mol_b, mol_a], isomers_by_key=isomers,
+        output_bundle_dir=tmp_path / "out2", receptor_dir=rec_dir,
+        work_dir=tmp_path / "work", checkpoint_path=ckpt_path, batch_size=3,
+    )
+    assert submitted_batches[1] == [f"{mol_b.inchikey_27}__00"]
+    assert res2.diagnostics["resumed_isomers"] == 2
+    assert res2.diagnostics["executed_isomers"] == 1
+    by_key2 = {r.inchikey_27: r for r in res2.rows}
+    assert by_key2[mol_a.inchikey_27].status == "ok"
+    assert by_key2[mol_a.inchikey_27].primary_score == pytest.approx(0.94)
+    assert by_key2[mol_b.inchikey_27].status == "ok"
+    assert by_key2[mol_b.inchikey_27].primary_score == pytest.approx(0.88)
+    for mol in (mol_a, mol_b):
+        assert (tmp_path / "out2" / "poses" / f"{mol.inchikey_27}.cif").is_file()
+        assert (tmp_path / "out2" / "poses" / f"{mol.inchikey_27}_ligand.sdf").is_file()
+
+    # Different seed invalidates prior checkpoint entries and reruns all isomers.
+    res3 = adapter.run_molecules(
+        task_id="t1_mmp8", molecules=[mol_b, mol_a], isomers_by_key=isomers,
+        output_bundle_dir=tmp_path / "out3", receptor_dir=rec_dir,
+        work_dir=tmp_path / "work", checkpoint_path=ckpt_path, batch_size=3, seed=99,
+    )
+    assert res3.diagnostics["resumed_isomers"] == 0
+    assert res3.diagnostics["executed_isomers"] == 3
+    assert len(submitted_batches[2]) == 3
+
+    # Corrupted confidence JSON yields explicit invalid_output instead of crashing the batch.
+    bad_dir = tmp_path / "corrupt_pred"
+    bad_dir.mkdir()
+    (bad_dir / "pred.cif").write_text(
+        "loop_\n_atom_site.group_PDB\n_atom_site.auth_asym_id\nATOM A\nHETATM LIG\n",
+        encoding="utf-8",
+    )
+    (bad_dir / "confidence_pred.json").write_text("{corrupt json", encoding="utf-8")
+    bad_parsed = boltz_mod._parse_boltz_outputs(bad_dir, ["A"], predict_affinity=False, elapsed=1.0)
+    assert bad_parsed["status"] == "failed" and bad_parsed["error_code"] == "invalid_output"
+
+
+def test_boltz2_shared_trunk_conf_export_matches_aff_predictions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import assayloop.tools.adapters.boltz2 as boltz_mod
+    from assayloop.tools.adapters.boltz2 import export_boltz2_conf_from_aff_predictions
+
+    cfg = load_pilot_tools()
+    mol = _sample_mol("FMEHHGANHOSPDY-HSZRJFAPSA-N")
+    isomers = {
+        mol.inchikey_27: {
+            "isomer_smiles": ["CCO", "CCN"], "n_isomers_kept": 2, "is_truncated": False
+        }
+    }
+    aff_root = tmp_path / "aff_preds"
+    _write_fake_boltz_stem_pred(
+        aff_root / "chunk_0000_out" / "boltz_results_batch_0000" / "predictions"
+        / f"{mol.inchikey_27}__00",
+        f"{mol.inchikey_27}__00",
+        l2p=0.9877482056617737, p2l=0.7605170011520386,
+        ligand_iptm=0.9867201447486877, complex_plddt=0.9715555906295776,
+        aff_val=-1.3298726081848145, aff_prob=0.9901142716407776,
+    )
+    _write_fake_boltz_stem_pred(
+        aff_root / "chunk_0000_out" / "boltz_results_batch_0000" / "predictions"
+        / f"{mol.inchikey_27}__01",
+        f"{mol.inchikey_27}__01",
+        l2p=0.9211111111111111, p2l=0.701,
+        ligand_iptm=0.915, complex_plddt=0.941,
+        aff_val=-2.5, aff_prob=0.999,
+    )
+    monkeypatch.setattr(boltz_mod.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(
+        boltz_mod, "extract_bond_order_restored_ligand_sdf",
+        lambda _cif, _smi, dst, _ik: (dst.write_text("M  END\n$$$$\n", encoding="utf-8") or True),
+    )
+
+    exp_dir = tmp_path / "conf_bundle"
+    exported = export_boltz2_conf_from_aff_predictions(
+        task_id="t1_mmp8", molecules=[mol], isomers_by_key=isomers,
+        aff_predictions_root=aff_root, output_bundle_dir=exp_dir,
+        conf_config=cfg["tools"]["boltz2_conf"], chain_sequences={"A": "AAA"},
+        write_bundle=True,
+    )
+    assert exported.diagnostics["derived_from_aff_predictions"] is True
+    assert exported.rows[0].primary_score == 0.9877482056617737
+    assert exported.rows[0].extra_metrics["ligand_iptm"] == 0.9867201447486877
+    assert "affinity_pred_value" not in exported.rows[0].extra_metrics
+    loaded = read_tool_output_bundle(exp_dir, verify_sha256=True)
+    assert loaded.rows[0].primary_score == 0.9877482056617737
+    assert (exp_dir / "poses" / f"{mol.inchikey_27}.cif").is_file()
+    assert (exp_dir / "poses" / f"{mol.inchikey_27}_ligand.sdf").is_file()
+
+    via_adapter = build_tool_adapter("boltz2_conf", cfg["tools"]["boltz2_conf"]).run_molecules(
+        task_id="t1_mmp8", molecules=[mol], isomers_by_key=isomers,
+        output_bundle_dir=tmp_path / "conf_via_adapter",
+        chain_sequences={"A": "AAA"}, shared_aff_predictions_dir=aff_root,
+    )
+    assert via_adapter.rows[0].primary_score == exported.rows[0].primary_score
+
+
+def test_autodock4_adapter_supports_cli_and_python_vina_backends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import assayloop.tools.adapters.docking as docking_mod
+
+    cfg = load_pilot_tools()
+    mol = _sample_mol("AAAAAAAAAAAAAA-UHFFFAOYSA-N")
+    rec_dir = tmp_path / "rec"
+    (rec_dir / "autodock4zn_maps").mkdir(parents=True)
+    (rec_dir / "autodock4_maps").mkdir(parents=True)
+
+    monkeypatch.setattr(docking_mod, "_prepare_ligand_3d_sdf", lambda *_a: True)
+    monkeypatch.setattr(docking_mod, "_convert_sdf_to_pdbqt", lambda *_a, **_kw: True)
+    monkeypatch.setattr(docking_mod, "_convert_pose_to_sanitized_sdf", lambda *_a, **_kw: True)
+
+    seen_cli: list[list[str]] = []
+
+    class _FakeProc:
+        returncode = 0
+
+    def _fake_run(cmd: list[str], **_kw: Any) -> _FakeProc:
+        seen_cli.append(cmd)
+        out_path = Path(cmd[cmd.index("--out") + 1])
+        out_path.write_text("REMARK VINA RESULT:   -10.305      0.0      0.0\n", encoding="utf-8")
+        return _FakeProc()
+
+    monkeypatch.setattr(docking_mod.shutil, "which", lambda _name: "/usr/bin/vina")
+    monkeypatch.setattr(docking_mod.subprocess, "run", _fake_run)
+    cli_zn = build_tool_adapter("autodock4zn", cfg["tools"]["autodock4zn"]).run_molecules(
+        task_id="t1_mmp8", molecules=[mol], isomers_by_key={},
+        output_bundle_dir=tmp_path / "cli_zn", receptor_dir=rec_dir,
+    )
+    assert cli_zn.diagnostics["backend"] == "cli"
+    assert cli_zn.rows[0].primary_score == pytest.approx(-10.305)
+    assert seen_cli[0][seen_cli[0].index("--maps") + 1].endswith("receptor_tz")
+
+    calls: list[tuple[str, Any]] = []
+
+    class _FakeVina:
+        def __init__(self, sf_name: str, seed: int, verbosity: int = 1) -> None:
+            calls.append(("init", (sf_name, seed, verbosity)))
+
+        def load_maps(self, prefix: str) -> None:
+            calls.append(("load_maps", prefix))
+
+        def set_ligand_from_file(self, lig: str) -> None:
+            calls.append(("set_ligand", lig))
+
+        def dock(self, exhaustiveness: int, n_poses: int) -> None:
+            calls.append(("dock", (exhaustiveness, n_poses)))
+
+        def write_poses(self, out_file: str, n_poses: int, overwrite: bool) -> None:
+            assert n_poses == 1 and overwrite is True
+            Path(out_file).write_text(
+                "REMARK VINA RESULT:   -11.412      0.0      0.0\n", encoding="utf-8"
+            )
+
+        def energies(self, n_poses: int = 1) -> list[list[float]]:
+            return [[-11.412]]
+
+    fake_mod = ModuleType("vina")
+    setattr(fake_mod, "Vina", _FakeVina)
+    monkeypatch.setitem(sys.modules, "vina", fake_mod)
+    monkeypatch.setattr(docking_mod.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(
+        docking_mod.importlib.util, "find_spec",
+        lambda name: object() if name == "vina" else None,
+    )
+    py_ad4 = build_tool_adapter("autodock4", cfg["tools"]["autodock4"]).run_molecules(
+        task_id="t2_fxa", molecules=[mol], isomers_by_key={},
+        output_bundle_dir=tmp_path / "py_ad4", receptor_dir=rec_dir, seed=42,
+    )
+    assert py_ad4.diagnostics["backend"] == "python_vina"
+    assert py_ad4.rows[0].status == "ok"
+    assert py_ad4.rows[0].primary_score == pytest.approx(-11.412)
+    assert calls[0] == ("init", ("ad4", 42, 0))
+    assert str(calls[1][1]).endswith("receptor")
+
+    monkeypatch.setattr(docking_mod.importlib.util, "find_spec", lambda _name: None)
+    missing = build_tool_adapter("autodock4", cfg["tools"]["autodock4"]).run_molecules(
+        task_id="t2_fxa", molecules=[mol], isomers_by_key={},
+        output_bundle_dir=tmp_path / "missing_ad4", receptor_dir=rec_dir,
+    )
+    assert missing.rows[0].status == "failed"
+    assert missing.rows[0].error_code == "missing_dependency"

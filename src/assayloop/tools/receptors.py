@@ -601,7 +601,7 @@ def _try_rdkit_meeko_ligand_pdbqt(
         try:
             restored = AllChem.AssignBondOrdersFromTemplate(tmpl, raw_mol)
             mol_h = Chem.AddHs(restored, addCoords=True)
-            setup = MoleculePreparation().prepare(mol_h)[0]
+            setup = MoleculePreparation(rigid_macrocycles=True).prepare(mol_h)[0]
             pdbqt_str, is_ok, _ = PDBQTWriterLegacy.write_string(setup)
             if is_ok and pdbqt_str:
                 ref_pdbqt.write_text(pdbqt_str, encoding="utf-8")

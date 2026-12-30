@@ -1,5 +1,6 @@
 # Isolated Colab GPU environment recipe for Boltz-2 (structure + optional affinity head).
-# Contains installation and weight SHA metadata only; gate thresholds live in pilot_tools.yaml.
+# Pinned CUDA 13 aligned stack preserving native cuequivariance acceleration and torch.jit.script.
+# Gate thresholds live exclusively in pilot_tools.yaml.
 
 env_name: boltz2_gpu
 compute_tier: gpu
@@ -8,11 +9,15 @@ tools:
   - boltz2_conf
   - boltz2_aff
 install_commands:
-  - "pip install --no-cache-dir 'boltz[cuda]' rdkit>=2024.3 chembl_structure_pipeline>=1.2"
+  - >-
+    pip install --no-cache-dir torch==2.15.0 boltz==2.2.1
+    cuequivariance-ops-cu13==0.14.1 cuequivariance-ops-torch-cu13==0.14.1
+    cuequivariance-torch==0.14.1 gemmi spyrmsd
+    "rdkit>=2024.3" "chembl_structure_pipeline>=1.2"
 artifacts:
   - name: "boltz2_conf_ckpt"
     source_url: "https://huggingface.co/boltz-community/boltz-2"
-    sha256: "TBD_PIN_ON_FIRST_COLAB_RUN"
+    sha256: "090e82ac8c92f5e943fa1b39e7410a44027bea7243c0bbb3caa67a77fc1428e1"
   - name: "boltz2_aff_ckpt"
     source_url: "https://huggingface.co/boltz-community/boltz-2"
-    sha256: "TBD_PIN_ON_FIRST_COLAB_RUN"
+    sha256: "dcc5cd3722b1c9eaa34267e4ae32f55cbbf1963f4c19319381ccfa30fdd2ca9e"
