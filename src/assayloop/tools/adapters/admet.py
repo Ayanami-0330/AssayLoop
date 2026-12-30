@@ -180,7 +180,8 @@ def _execute_smartcyp_cli(
     csv_hits = sorted(scratch.glob("*.csv"))
     if proc.returncode != 0 or not csv_hits:
         return None, per_mol
-    return _parse_smartcyp_csv(csv_hits[0]), per_mol
+    index_to_key = {str(idx): mol.inchikey_27 for idx, mol in enumerate(molecules, start=1)}
+    return _parse_smartcyp_csv(csv_hits[0], index_to_key=index_to_key), per_mol
 
 
 class SmartCypAdapter(ToolAdapter):
@@ -231,19 +232,23 @@ class SmartCypAdapter(ToolAdapter):
         )
 
 
-def _parse_smartcyp_csv(csv_path: Path) -> dict[str, list[dict[str, str]]]:
+def _parse_smartcyp_csv(
+    csv_path: Path,
+    index_to_key: Mapping[str, str] | None = None,
+) -> dict[str, list[dict[str, str]]]:
     grouped: dict[str, list[dict[str, str]]] = {}
     with csv_path.open("r", encoding="utf-8", newline="") as handle:
         for row in csv.DictReader(handle):
-            key = (row.get("Molecule") or row.get("Name") or "").strip()
-            if not key:
+            raw_key = (row.get("Molecule") or row.get("Name") or "").strip()
+            if not raw_key:
                 continue
+            key = index_to_key.get(raw_key, raw_key) if index_to_key is not None else raw_key
             grouped.setdefault(key, []).append(
                 {
                     "atom": (row.get("Atom") or "").strip(),
                     "cyp3a4_rank": (row.get("Ranking") or row.get("3A4_rank") or "").strip(),
-                    "cyp2d6_rank": (row.get("2D6_rank") or "").strip(),
-                    "cyp2c9_rank": (row.get("2C9_rank") or "").strip(),
+                    "cyp2d6_rank": (row.get("2D6ranking") or row.get("2D6_rank") or "").strip(),
+                    "cyp2c9_rank": (row.get("2Cranking") or row.get("2C9_rank") or "").strip(),
                 }
             )
     return grouped

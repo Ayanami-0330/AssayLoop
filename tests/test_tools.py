@@ -16,7 +16,11 @@ import pytest
 
 from assayloop import get_repo_root, load_pilot_tools
 from assayloop.tools.adapters import build_tool_adapter, select_stratified_smoke_subset
-from assayloop.tools.adapters.admet import _infer_ph74_ionization, classify_varma_eccs_proxy
+from assayloop.tools.adapters.admet import (
+    _infer_ph74_ionization,
+    _parse_smartcyp_csv,
+    classify_varma_eccs_proxy,
+)
 from assayloop.tools.adapters.boltz2 import (
     format_ligand_pdb_block,
     inspect_boltz_confidence_metrics,
@@ -891,3 +895,21 @@ def test_fetch_rcsb_chemcomp_smiles_reads_uppercase_keys(monkeypatch: pytest.Mon
         receptors_mod.urllib.request, "urlopen", lambda *_a, **_kw: _FakeResp(payload)
     )
     assert receptors_mod.fetch_rcsb_chemcomp_smiles("QZK") == "c1ccccc1"
+
+
+def test_parse_smartcyp_csv_maps_ordinal_index_and_real_columns(tmp_path: Path) -> None:
+    csv_path = tmp_path / "smartcyp.csv"
+    csv_path.write_text(
+        "Molecule,Atom,Ranking,Score,Energy,Relative Span,2D6ranking,2D6score,"
+        "Span2End,N+Dist,2Cranking,2Cscore,COODist,2DSASA\n"
+        "1,C.1,2,79.15,89.6,1,3,87.15,0,0,4,87.15,0,61.29\n"
+        "2,C.2,1,56.71,62.2,0.5,1,67.41,1,0,2,66.61,0,37.23\n",
+        encoding="utf-8",
+    )
+    parsed = _parse_smartcyp_csv(csv_path, index_to_key={"1": "IK_FIRST", "2": "IK_SECOND"})
+    assert parsed["IK_FIRST"] == [
+        {"atom": "C.1", "cyp3a4_rank": "2", "cyp2d6_rank": "3", "cyp2c9_rank": "4"}
+    ]
+    assert parsed["IK_SECOND"] == [
+        {"atom": "C.2", "cyp3a4_rank": "1", "cyp2d6_rank": "1", "cyp2c9_rank": "2"}
+    ]
