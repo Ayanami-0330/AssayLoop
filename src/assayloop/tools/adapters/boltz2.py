@@ -6,6 +6,7 @@ files in the identical coordinate frame for PoseBusters and PLIP downstream chec
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import shutil
@@ -18,6 +19,7 @@ from assayloop.tools.adapters.base import AdapterRunResult, ToolAdapter
 from assayloop.tools.sanitizer import strip_cif_headers, strip_sdf_header
 from assayloop.tools.schema import LabelFreeMolecule, ToolScoreRow, write_tool_output_bundle
 from assayloop.tools.stereo import aggregate_isomer_outcomes
+from assayloop.utils.hashing import sha256_file
 
 
 def resolve_chain_msa_paths(
@@ -339,11 +341,45 @@ def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
     tmp_path.replace(path)
 
 
+def compute_boltz_input_fingerprint(
+    *,
+    task_id: str,
+    tool_id: str,
+    seed: int,
+    chain_sequences: Mapping[str, str],
+    ions: Mapping[str, int],
+    msa_by_chain: Mapping[str, Path],
+    diffusion_samples: int,
+    predict_affinity: bool,
+) -> str:
+    """Compute a path-independent SHA-256 fingerprint over Boltz-2 inference inputs."""
+    msa_digests = {
+        str(chain_id): {
+            "size_bytes": Path(path).stat().st_size,
+            "sha256": sha256_file(path),
+        }
+        for chain_id, path in sorted(msa_by_chain.items())
+    }
+    payload = {
+        "task_id": str(task_id),
+        "tool_id": str(tool_id),
+        "seed": int(seed),
+        "chain_sequences": {str(ch): str(seq) for ch, seq in sorted(chain_sequences.items())},
+        "ions": {str(ion): int(cnt) for ion, cnt in sorted(ions.items())},
+        "msa_by_chain": msa_digests,
+        "diffusion_samples": int(diffusion_samples),
+        "predict_affinity": bool(predict_affinity),
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def _load_completed_checkpoint(
     checkpoint_path: Path,
     *,
     tool_id: str,
     seed: int,
+    input_fingerprint: str,
 ) -> dict[str, dict[str, Any]]:
     if not checkpoint_path.is_file():
         return {}
@@ -353,7 +389,8 @@ def _load_completed_checkpoint(
         return {}
     if not isinstance(raw, Mapping):
         return {}
-    if raw.get("tool_id") != tool_id or raw.get("seed") != seed:
+    expected = (tool_id, seed, input_fingerprint)
+    if (raw.get("tool_id"), raw.get("seed"), raw.get("input_fingerprint")) != expected:
         return {}
     entries = raw.get("completed", {})
     if not isinstance(entries, Mapping):
@@ -739,6 +776,7 @@ class Boltz2Adapter(ToolAdapter):
         checkpoint_path: Path,
         tasks: Sequence[Mapping[str, Any]],
         *,
+        task_id: str,
         chain_sequences: Mapping[str, str],
         ions: Mapping[str, int],
         msa_by_chain: Mapping[str, Path],
@@ -746,15 +784,20 @@ class Boltz2Adapter(ToolAdapter):
         batch_size: int,
         seed: int,
         timeout_sec: float,
-    ) -> tuple[dict[str, dict[str, Any]], int, int]:
+    ) -> tuple[dict[str, dict[str, Any]], int, int, str]:
+        diffusion_samples = int(self.config.get("diffusion_samples", 1))
+        write_full_pae = bool(self.config.get("write_full_pae", False))
+        input_fp = compute_boltz_input_fingerprint(
+            task_id=task_id, tool_id=self.tool_id, seed=seed,
+            chain_sequences=chain_sequences, ions=ions, msa_by_chain=msa_by_chain,
+            diffusion_samples=diffusion_samples, predict_affinity=predict_affinity,
+        )
         completed = _load_completed_checkpoint(
-            checkpoint_path, tool_id=self.tool_id, seed=seed
+            checkpoint_path, tool_id=self.tool_id, seed=seed, input_fingerprint=input_fp
         )
         outcomes: dict[str, dict[str, Any]] = dict(completed)
         pending = [item for item in tasks if str(item["stem"]) not in completed]
         resumed_count = len(tasks) - len(pending)
-        diffusion_samples = int(self.config.get("diffusion_samples", 1))
-        write_full_pae = bool(self.config.get("write_full_pae", False))
         for start in range(0, len(pending), batch_size):
             chunk_idx = start // batch_size
             chunk_out = _run_boltz_batch_chunk(
@@ -770,9 +813,15 @@ class Boltz2Adapter(ToolAdapter):
                     completed[stem] = entry
             _write_json_atomic(
                 checkpoint_path,
-                {"tool_id": self.tool_id, "seed": seed, "completed": completed},
+                {
+                    "task_id": task_id,
+                    "tool_id": self.tool_id,
+                    "seed": seed,
+                    "input_fingerprint": input_fp,
+                    "completed": completed,
+                },
             )
-        return outcomes, resumed_count, len(pending)
+        return outcomes, resumed_count, len(pending), input_fp
 
     def run_molecules(
         self,
@@ -806,8 +855,8 @@ class Boltz2Adapter(ToolAdapter):
             )
         )
         tasks = _collect_sorted_isomer_tasks(molecules, isomers_by_key)
-        outcomes, resumed, executed = self._run_batched_with_checkpoint(
-            exe, scratch, ckpt_path, tasks, chain_sequences=seqs,
+        outcomes, resumed, executed, input_fp = self._run_batched_with_checkpoint(
+            exe, scratch, ckpt_path, tasks, task_id=task_id, chain_sequences=seqs,
             ions=dict(kwargs.get("ions") or {}), msa_by_chain=msa_map,
             predict_affinity=pred_aff, batch_size=batch_size, seed=seed,
             timeout_sec=timeout_sec,
@@ -820,6 +869,6 @@ class Boltz2Adapter(ToolAdapter):
             diagnostics={
                 "msa_chains_cached": sorted(msa_map), "batch_size": batch_size,
                 "resumed_isomers": resumed, "executed_isomers": executed,
-                "checkpoint_path": str(ckpt_path),
+                "checkpoint_path": str(ckpt_path), "input_fingerprint": input_fp,
             },
         )

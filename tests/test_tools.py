@@ -1635,3 +1635,115 @@ def test_autodock4_adapter_supports_cli_and_python_vina_backends(
     )
     assert missing.rows[0].status == "failed"
     assert missing.rows[0].error_code == "missing_dependency"
+
+
+def test_tool_score_row_rejects_non_finite_scores() -> None:
+    bad_values = (float("nan"), float("inf"), float("-inf"))
+    for val in bad_values:
+        with pytest.raises(ValueError, match="finite primary_score"):
+            ToolScoreRow(
+                inchikey_27="AAAAAAAAAAAAAA-UHFFFAOYSA-N", status="ok",
+                primary_score=val, mean_score=0.5,
+                n_isomers_enumerated=1, n_isomers_succeeded=1,
+                is_truncated=False, runtime_sec=1.0,
+            ).validate()
+        with pytest.raises(ValueError, match="finite mean_score"):
+            ToolScoreRow(
+                inchikey_27="AAAAAAAAAAAAAA-UHFFFAOYSA-N", status="ok",
+                primary_score=0.5, mean_score=val,
+                n_isomers_enumerated=1, n_isomers_succeeded=1,
+                is_truncated=False, runtime_sec=1.0,
+            ).validate()
+
+
+def test_boltz2_checkpoint_input_fingerprint_invalidation_and_msa_relocation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import assayloop.tools.adapters.boltz2 as boltz_mod
+
+    cfg = load_pilot_tools()
+    mol = _sample_mol("AAAAAAAAAAAAAA-UHFFFAOYSA-N")
+    work_dir = tmp_path / "work"
+    ckpt_path = work_dir / "checkpoint.json"
+    calls: list[list[str]] = []
+
+    class _FakeProc:
+        returncode = 0
+
+    def _fake_run(cmd: list[str], **_kw: Any) -> _FakeProc:
+        in_dir = Path(cmd[cmd.index("predict") + 1])
+        out_dir = Path(cmd[cmd.index("--out_dir") + 1])
+        stems = sorted(p.stem for p in in_dir.glob("*.yaml"))
+        calls.append(stems)
+        for stem in stems:
+            _write_fake_boltz_stem_pred(
+                out_dir / f"boltz_results_{in_dir.name}" / "predictions" / stem,
+                stem, l2p=0.91,
+            )
+        return _FakeProc()
+
+    monkeypatch.setattr(boltz_mod.shutil, "which", lambda _name: "/bin/boltz")
+    monkeypatch.setattr(boltz_mod.subprocess, "run", _fake_run)
+    monkeypatch.setattr(
+        boltz_mod, "extract_bond_order_restored_ligand_sdf",
+        lambda _cif, _smi, dst, _ik: (dst.write_text("M  END\n$$$$\n", encoding="utf-8") or True),
+    )
+
+    def _make_rec(name: str, seq: str, msa_text: str) -> Path:
+        rec = tmp_path / name
+        msa_dir = rec / "msa"
+        msa_dir.mkdir(parents=True, exist_ok=True)
+        (rec / "chain_sequences.json").write_text(json.dumps({"A": seq}), encoding="utf-8")
+        (msa_dir / "msa_A.csv").write_text(msa_text, encoding="utf-8")
+        return rec
+
+    adapter = build_tool_adapter("boltz2_conf", cfg["tools"]["boltz2_conf"])
+    rec_base = _make_rec("rec_base", "AAA", "key,sequence\n0,AAA\n")
+    rec_seq = _make_rec("rec_seq", "AAB", "key,sequence\n0,AAA\n")
+    rec_msa_diff = _make_rec("rec_msa_diff", "AAA", "key,sequence\n0,AAB\n")
+    rec_relocated = _make_rec("rec_relocated", "AAA", "key,sequence\n0,AAA\n")
+
+    def _run_case(tag: str, task_id: str, rec: Path, ions: dict[str, int]) -> Any:
+        return adapter.run_molecules(
+            task_id=task_id, molecules=[mol], isomers_by_key={},
+            output_bundle_dir=tmp_path / tag, receptor_dir=rec,
+            ions=ions, work_dir=work_dir, checkpoint_path=ckpt_path,
+            batch_size=2, seed=42,
+        )
+
+    res0 = _run_case("o0", "t1_mmp8", rec_base, {"ZN": 2})
+    assert len(calls) == 1 and res0.diagnostics["executed_isomers"] == 1
+    base_fp = res0.diagnostics["input_fingerprint"]
+
+    # Mutating task_id, chain_sequences, ions, or equal-size MSA content invalidates checkpoint.
+    for tag, tid, rec, ions in (
+        ("o1_task", "t2_fxa", rec_base, {"ZN": 2}),
+        ("o2_seq", "t1_mmp8", rec_seq, {"ZN": 2}),
+        ("o3_ions", "t1_mmp8", rec_base, {"ZN": 1}),
+        ("o4_msa", "t1_mmp8", rec_msa_diff, {"ZN": 2}),
+    ):
+        before = len(calls)
+        res = _run_case(tag, tid, rec, ions)
+        assert len(calls) == before + 1
+        assert res.diagnostics["resumed_isomers"] == 0
+        assert res.diagnostics["executed_isomers"] == 1
+        assert res.diagnostics["input_fingerprint"] != base_fp
+
+    # Legacy checkpoint missing input_fingerprint is rejected and rewritten cleanly.
+    res_base = _run_case("o5_base", "t1_mmp8", rec_base, {"ZN": 2})
+    legacy = json.loads(ckpt_path.read_text(encoding="utf-8"))
+    legacy.pop("input_fingerprint")
+    ckpt_path.write_text(json.dumps(legacy), encoding="utf-8")
+    before = len(calls)
+    res_legacy = _run_case("o6_legacy", "t1_mmp8", rec_base, {"ZN": 2})
+    assert len(calls) == before + 1
+    assert res_legacy.diagnostics["resumed_isomers"] == 0
+    assert res_legacy.diagnostics["input_fingerprint"] == res_base.diagnostics["input_fingerprint"]
+
+    # Relocating identical MSA content to a different directory preserves input_fingerprint.
+    before = len(calls)
+    res_reloc = _run_case("o7_reloc", "t1_mmp8", rec_relocated, {"ZN": 2})
+    assert len(calls) == before
+    assert res_reloc.diagnostics["resumed_isomers"] == 1
+    assert res_reloc.diagnostics["executed_isomers"] == 0
+    assert res_reloc.diagnostics["input_fingerprint"] == base_fp

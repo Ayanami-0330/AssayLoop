@@ -177,6 +177,16 @@ class ToolScoreRow:
             )
         if self.runtime_sec < 0 or not math.isfinite(self.runtime_sec):
             raise ValueError(f"Invalid runtime_sec '{self.runtime_sec}' for {self.inchikey_27}.")
+        if self.primary_score is not None and not math.isfinite(self.primary_score):
+            raise ValueError(
+                f"Expected finite primary_score for {self.inchikey_27}, "
+                f"got '{self.primary_score}'."
+            )
+        if self.mean_score is not None and not math.isfinite(self.mean_score):
+            raise ValueError(
+                f"Expected finite mean_score for {self.inchikey_27}, "
+                f"got '{self.mean_score}'."
+            )
 
 
 @dataclass(frozen=True)
