@@ -1,0 +1,18 @@
+# Isolated Colab GPU environment recipe for Boltz-2 (structure + optional affinity head).
+# Contains installation and weight SHA metadata only; gate thresholds live in pilot_tools.yaml.
+
+env_name: boltz2_gpu
+compute_tier: gpu
+python_version: "3.11"
+tools:
+  - boltz2_conf
+  - boltz2_aff
+install_commands:
+  - "pip install --no-cache-dir 'boltz[cuda]' rdkit>=2024.3 chembl_structure_pipeline>=1.2"
+artifacts:
+  - name: "boltz2_conf_ckpt"
+    source_url: "https://huggingface.co/boltz-community/boltz-2"
+    sha256: "TBD_PIN_ON_FIRST_COLAB_RUN"
+  - name: "boltz2_aff_ckpt"
+    source_url: "https://huggingface.co/boltz-community/boltz-2"
+    sha256: "TBD_PIN_ON_FIRST_COLAB_RUN"

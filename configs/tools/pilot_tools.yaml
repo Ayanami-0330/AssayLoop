@@ -1,0 +1,562 @@
+# Single source of truth for Stage 2 pilot tool candidates, receptors, gates, and budget.
+# Environment installation commands and model-weight SHA recipes live exclusively under
+# configs/envs/tools/*.yaml with zero duplicated gate thresholds.
+
+schema_version: 1
+
+stereo_enumeration:
+  tasks_enabled:
+    - t1_mmp8
+    - t2_fxa
+  tasks_disabled:
+    - t5_openadmet_hlm
+  max_isomers_kept: 8
+  probe_max_isomers: 9
+  only_unassigned: true
+  unique: true
+  try_embedding: true
+  random_seed: 2025
+  record_theoretical_count: true
+  rationale: >-
+    Engineering cap aligned with standard 4-16 isomer docking budgets. Unbound force-field
+    energy pre-filtering is omitted because enantiomers have identical unbound energies.
+    Probing at maxIsomers=9 detects truncation cleanly before slicing to the first 8 isomers;
+    GetStereoisomerCount tracks rare cases where tryEmbedding drops candidates below 9.
+
+smoke_test:
+  sample_size_per_task: 20
+  stratification_seed: 2025
+  redundancy_sample_size: 100
+  deterministic_seed: 42
+  docking_exhaustiveness: 8
+  reference_gpu: "Colab L4 24GB"
+
+gates:
+  redundancy:
+    positive_spearman_threshold: 0.85
+    min_shared_samples: 10
+    allow_negative_correlation_retention: true
+    historical_can_eliminate_zero_shot: false
+    t5_sample_scope: full_pool
+    t1_t2_fast_docking_min_samples: 100
+    defer_cofolding_matrix_to_prerun: true
+    tie_breaker_order:
+      - cleaner_leakage_tier
+      - lower_failure_rate
+      - lower_uncached_runtime_and_simpler_deps
+    source_type: preregistered_protocol
+    citation: "AssayLoop two-week framework Section 2.3"
+
+  failure_rate:
+    cofolding_max: 0.15
+    cofolding_smoke_max_failures: 3
+    cofolding_source_type: literature
+    cofolding_citation: "Runs N' Poses (NSMB 2026) Table 2: Boltz-2 157/1028 = 15.3% failed"
+    classical_or_admet_max: 0.10
+    classical_smoke_max_failures: 2
+    classical_source_type: engineering_gate
+    classical_citation: "Engineering gate referencing MetalProGNet (Chem. Sci. 2023) Fig. 2d 9.8%"
+
+  direct_label_overlap:
+    clean_max: 0.0
+    retain_with_sensitivity_max: 0.01
+    replace_preferred_max: 0.05
+    exclude_above: 0.05
+    record_inchikey_list_above_zero: true
+    require_stage3_top40_sensitivity_above_zero: true
+    source_type: engineering_gate
+    citation: "AssayLoop master protocol Section 7 and Stage 2 Block 4"
+
+  runtime:
+    reference_gpu: "Colab L4 24GB"
+    fast_tool_max_sec_per_isomer: 30.0
+    cofolding_max_sec_per_isomer: 90.0
+    source_type: engineering_gate
+    citation: "Engineering gate aligned with Wang & Kireev (JCIM 2026) excluding hour-scale MD/ABFE"
+
+  reproducibility:
+    require_identical_status_codes: true
+    cpu_max_abs_diff: 0.0001
+    gpu_docking_min_spearman: 0.999
+    gpu_docking_max_abs_diff_kcal: 0.05
+    cofolding_min_spearman: 0.999
+    cofolding_median_abs_diff_iptm: 0.005
+    cofolding_max_abs_diff_iptm: 0.02
+    verify_boltz_batch_seed_isolation: true
+    source_type: engineering_gate
+    citation: "Engineering gate aligned with TDC Audit (JCIM 2026) reproducibility requirements"
+
+budget_and_checkpoint1:
+  colab_pro_balance_cu_snapshot: 399.93
+  total_cu_warning_limit: 120.0
+  reference_gpu_tier: "L4"
+  min_admitted_tools_per_task: 3
+  min_independent_ranking_tools_per_task: 2
+  chunk_size_isomers: 150
+  fixed_overhead_hours_per_gpu_tool: 0.08
+  fixed_overhead_hours_per_cpu_tool: 0.02
+  gpu_hourly_cu_rates:
+    cpu: 0.07
+    T4: 1.17
+    L4: 2.00
+    A100: 7.00
+  boltz2_sampling:
+    seeds: 1
+    diffusion_samples: 1
+    citation: "Runs N' Poses (NSMB 2026) p. 786 and Fig. 6d (~5-10x trunk-amortized savings)"
+
+receptors:
+  quality_gates:
+    max_r_free: 0.45
+    max_r_free_minus_r_work: 0.05
+    max_missing_pocket_heavy_atoms: 0
+    pocket_cutoff_angstrom: 8.0
+    max_redock_rmsd_angstrom: 2.0
+    box_rg_multiplier: 2.9
+    box_padding_angstrom: 10.0
+    box_min_edge_angstrom: 22.0
+    zn_n_min_angstrom: 1.9
+    zn_n_max_angstrom: 2.4
+    zn_h_clash_min_angstrom: 1.6
+    expected_catalytic_his_count: 3
+    pdb_whitelist_records:
+      - ATOM
+      - HETATM
+      - TER
+      - END
+    citations:
+      crystal_quality: "Runs N' Poses (NSMB 2026, Methods - Dataset curation)"
+      exact_zero_overlap: "TDC Audit (JCIM 2026); Bento et al. (2020)"
+      zn_his_protonation: "AutoDock4Zn (Santos-Martins et al., JCIM 2014)"
+      redock_rmsd: "PoseBusters (Chem. Sci. 2024); Runs N' Poses p. 783; MetalProGNet p. 2059"
+      docking_box: "Feinstein & Brylinski (J. Cheminform. 2015, 7:18; Runs N' Poses Ref 67)"
+      whitelist_sanitization: "AssayLoop engineering security specification"
+
+  t1_mmp8:
+    uniprot_id: "P22894"
+    pfam_family: "PF00413"
+    assembly_id: 1
+    retained_chains: ["A"]
+    retained_ions:
+      ZN: 2
+      CA: 2
+    removed_buffers: ["MES", "HOH", "SO4", "GOL"]
+    template_search_cutoff_date: "2023-06-01"
+    excluded_pdb_ids:
+      - "1BZS"
+      - "1I76"
+      - "2OY4"
+    sanofi_lineage_pdb_ids:
+      - "1BZS"
+      - "1I76"
+    candidates:
+      - pdb_id: "1ZS0"
+        resolution_angstrom: 1.56
+        r_work: 0.210
+        r_free: 0.235
+        ligand_resname: "EIN"
+        chains: ["A"]
+        notes: "Contains MES buffer; inspect distance to catalytic pocket."
+      - pdb_id: "4QKZ"
+        resolution_angstrom: 1.20
+        r_work: 0.170
+        r_free: 0.194
+        ligand_resname: "QZK"
+        chains: ["A"]
+        notes: "Highest resolution candidate; contains MES buffer."
+      - pdb_id: "1ZP5"
+        resolution_angstrom: 1.80
+        r_work: 0.216
+        r_free: 0.251
+        ligand_resname: "2NI"
+        chains: ["A"]
+        notes: "No MES buffer in pocket."
+      - pdb_id: "3TT4"
+        resolution_angstrom: 1.88
+        r_work: 0.191
+        r_free: 0.258
+        ligand_resname: "E1S"
+        chains: ["A"]
+        notes: "Expected delta-R 0.067 > 0.05; audited transparently for completeness."
+
+  t2_fxa:
+    uniprot_id: "P00742"
+    pfam_family: "PF00089"
+    assembly_id: 1
+    retained_chains: ["heavy", "light"]
+    retained_ions:
+      CA: 1
+    removed_buffers: ["EDO", "HOH", "SO4", "GOL"]
+    measure_na_distance: true
+    template_search_cutoff_date: "2023-06-01"
+    excluded_pdb_ids:
+      - "1LPG"
+      - "1LPK"
+      - "1LPZ"
+      - "1LQD"
+      - "2BMG"
+      - "2BOH"
+      - "2BQ6"
+      - "2BQ7"
+      - "2BQW"
+      - "4A7I"
+      - "1EZQ"
+      - "1F0R"
+      - "1F0S"
+      - "1KSN"
+      - "1NFU"
+      - "1NFW"
+      - "1NFX"
+      - "1NFY"
+      - "4BTT"
+      - "4BTU"
+      - "4BTI"
+      - "9I24"
+    sanofi_lineage_pdb_ids:
+      - "1LPG"
+      - "1LPK"
+      - "1LPZ"
+      - "1LQD"
+      - "2BMG"
+      - "2BOH"
+      - "2BQ6"
+      - "2BQ7"
+      - "2BQW"
+      - "4A7I"
+      - "1EZQ"
+      - "1F0R"
+      - "1F0S"
+      - "1KSN"
+      - "1NFU"
+      - "1NFW"
+      - "1NFX"
+      - "1NFY"
+      - "4BTT"
+      - "4BTU"
+      - "4BTI"
+    candidates:
+      - pdb_id: "3KL6"
+        resolution_angstrom: 1.45
+        r_work: 0.194
+        r_free: 0.212
+        ligand_resname: "443"
+        chains: ["A", "B"]
+        notes: "TAK-442 heterodimer (298 aa); contains EDO buffer."
+      - pdb_id: "2XBW"
+        resolution_angstrom: 1.72
+        r_work: 0.192
+        r_free: 0.218
+        ligand_resname: "455"
+        chains: ["A", "L"]
+        notes: "Heterodimer (296 aa); measure structural NA distance to docking box."
+      - pdb_id: "2W26"
+        resolution_angstrom: 2.08
+        r_work: 0.220
+        r_free: 0.259
+        ligand_resname: "RIV"
+        chains: ["A", "B"]
+        notes: "Rivaroxaban heterodimer (285 aa); no crystallization buffer."
+
+sanitizer:
+  static_forbidden_terms:
+    - "mmp8"
+    - "mmp-8"
+    - "collagenase"
+    - "fxa"
+    - "factor xa"
+    - "coagulation factor x"
+    - "sanofi"
+    - "retrodmta"
+    - "openadmet"
+    - "expansionrx"
+    - "hlm clint"
+    - "p22894"
+    - "p00742"
+    - "t1_mmp8"
+    - "t2_fxa"
+    - "t5_openadmet_hlm"
+    - "private_gt"
+    - "receptors/"
+    - "dev_train_3759"
+    - "raw_id"
+    - "official_series"
+  censor_tokens:
+    - "< 4.5"
+    - "<4.5"
+    - "> 252.5"
+    - ">252.5"
+  manifest_exempt_keys:
+    - "created_utc"
+    - "updated_utc"
+    - "sha256"
+    - "scores_sha256"
+    - "details_sha256"
+    - "pose_sha256_map"
+    - "file_sha256_map"
+    - "tool_version"
+    - "source_commit"
+    - "assayloop_version"
+
+tools:
+  unidock_vina:
+    tasks: ["t1_mmp8", "t2_fxa"]
+    paradigm: "classical_physics_docking"
+    compute_tier: "gpu"
+    env_recipe: "configs/envs/tools/unidock_gpu.yaml"
+    adapter_key: "unidock_vina"
+    is_ranking_tool: true
+    is_cofolding: false
+    training_regime: "physics_no_label_training"
+    arena_role: "primary_candidate"
+    score_direction: "lower"
+    primary_score_unit: "kcal/mol"
+    pose_format: "sdf"
+    exhaustiveness: 8
+    num_modes: 1
+    direct_label_snapshot: null
+    tier2_snapshot: null
+    citation: "Zhang & Hou (2024); Yu et al. (JCTC 2023)"
+    training_data_cutoff: "not_applicable_physics"
+
+  gnina_1_3:
+    tasks: ["t1_mmp8", "t2_fxa"]
+    paradigm: "cnn_docking_independent_search"
+    compute_tier: "gpu"
+    env_recipe: "configs/envs/tools/gnina_gpu.yaml"
+    adapter_key: "gnina_1_3"
+    is_ranking_tool: true
+    is_cofolding: false
+    training_regime: "zero_shot_public"
+    arena_role: "primary_candidate"
+    score_direction: "higher"
+    primary_score_unit: "pK_CNNaffinity"
+    pose_format: "sdf"
+    mode: "independent_docking_search_and_cnn_scoring"
+    exhaustiveness: 8
+    num_modes: 1
+    direct_label_snapshot: "crossdocked2020_v1_3_pdbbind"
+    tier2_snapshot: "crossdocked2020_poses"
+    citation: "McNutt et al. (J. Cheminform. 2025); Wang & Kireev (JCIM 2026)"
+    training_data_cutoff: "CrossDocked2020 v1.3 / PDBbind 2020"
+
+  boltz2_conf:
+    tasks: ["t1_mmp8", "t2_fxa"]
+    paradigm: "cofolding_structure_confidence"
+    compute_tier: "gpu"
+    env_recipe: "configs/envs/tools/boltz2_gpu.yaml"
+    adapter_key: "boltz2_conf"
+    is_ranking_tool: true
+    is_cofolding: true
+    training_regime: "zero_shot_structure_only"
+    arena_role: "primary_candidate"
+    score_direction: "higher"
+    primary_score_unit: "pair_chains_iptm_l2p"
+    pose_format: "boltz2_cif_and_sdf"
+    write_full_pae: true
+    diffusion_samples: 1
+    direct_label_snapshot: null
+    tier2_snapshot: "pdb_le_2023_06_01"
+    citation: "Passaro et al. (2025); Runs N' Poses (NSMB 2026, Fig. 6e-f)"
+    training_data_cutoff: "2023-06-01 (PDB + MD; frozen trunk before affinity head)"
+
+  boltz2_aff:
+    tasks: ["t1_mmp8", "t2_fxa"]
+    paradigm: "cofolding_affinity_head"
+    compute_tier: "gpu"
+    env_recipe: "configs/envs/tools/boltz2_gpu.yaml"
+    adapter_key: "boltz2_aff"
+    is_ranking_tool: true
+    is_cofolding: true
+    training_regime: "zero_shot_public"
+    arena_role: "primary_candidate"
+    score_direction: "higher"
+    primary_score_unit: "pIC50_equiv_boltz2_aff"
+    pose_format: "boltz2_cif_and_sdf"
+    write_full_pae: true
+    diffusion_samples: 1
+    direct_label_snapshot: "chembl34_bindingdb_worst_case"
+    tier2_snapshot: "pdb_le_2023_06_01"
+    citation: "Passaro et al. (2025); conservative worst-case ChEMBL v34 + BindingDB audit"
+    training_data_cutoff: "ChEMBL v34 / BindingDB (exact 750K filter undisclosed)"
+
+  autodock4zn:
+    tasks: ["t1_mmp8"]
+    paradigm: "zinc_specialized_physics_docking"
+    compute_tier: "cpu"
+    env_recipe: "configs/envs/tools/docking_cpu.yaml"
+    adapter_key: "autodock4zn"
+    is_ranking_tool: true
+    is_cofolding: false
+    training_regime: "physics_no_label_training"
+    arena_role: "primary_candidate"
+    score_direction: "lower"
+    primary_score_unit: "kcal/mol"
+    pose_format: "sdf"
+    exhaustiveness: 8
+    num_modes: 1
+    ad4zn_param_file: "AD4Zn.dat"
+    direct_label_snapshot: null
+    tier2_snapshot: null
+    citation: "Santos-Martins et al. (JCIM 2014); Eberhardt et al. (JCIM 2021)"
+    training_data_cutoff: "not_applicable_physics"
+
+  metalprognet:
+    tasks: ["t1_mmp8"]
+    paradigm: "metal_gnn_rescorer"
+    compute_tier: "gpu"
+    env_recipe: "configs/envs/tools/metalprognet_gpu.yaml"
+    adapter_key: "metalprognet"
+    is_ranking_tool: true
+    is_cofolding: false
+    training_regime: "zero_shot_public"
+    arena_role: "primary_candidate"
+    score_direction: "higher"
+    primary_score_unit: "pK_metalprognet"
+    pose_format: "sdf"
+    upstream_docking_tool: "unidock_vina"
+    require_docked_pose_weights_check: true
+    runner_python_env: "METALPROGNET_PYTHON"
+    runner_script_env: "METALPROGNET_SCRIPT"
+    direct_label_snapshot: "pdbbind_v2020_metal_3079"
+    tier2_snapshot: null
+    citation: "Jiang et al. (Chem. Sci. 2023, Table 3 & Fig. 2d)"
+    training_data_cutoff: "PDBbind v2020 metal subset (3,079 complexes)"
+
+  autodock4:
+    tasks: ["t2_fxa"]
+    paradigm: "classical_grid_forcefield_docking"
+    compute_tier: "cpu"
+    env_recipe: "configs/envs/tools/docking_cpu.yaml"
+    adapter_key: "autodock4"
+    is_ranking_tool: true
+    is_cofolding: false
+    training_regime: "physics_no_label_training"
+    arena_role: "primary_candidate"
+    score_direction: "lower"
+    primary_score_unit: "kcal/mol"
+    pose_format: "sdf"
+    exhaustiveness: 8
+    num_modes: 1
+    direct_label_snapshot: null
+    tier2_snapshot: null
+    citation: "Morris et al. (J. Comput. Chem. 2009); Eberhardt et al. (JCIM 2021); Zhang & Hou (2024)"
+    training_data_cutoff: "not_applicable_physics"
+
+  maplight_gnn:
+    tasks: ["t5_openadmet_hlm"]
+    paradigm: "gradient_boosted_fingerprint_and_gnn_admet"
+    compute_tier: "cpu"
+    env_recipe: "configs/envs/tools/admet_cpu.yaml"
+    adapter_key: "maplight_gnn"
+    is_ranking_tool: true
+    is_cofolding: false
+    training_regime: "zero_shot_public"
+    arena_role: "primary_candidate"
+    score_direction: "lower"
+    primary_score_unit: "predicted_HLM_CLint"
+    pose_format: "none"
+    runner_command_env: "MAPLIGHT_GNN_CMD"
+    direct_label_snapshot: "tdc_clearance_microsome_az"
+    tier2_snapshot: null
+    citation: "TDC Audit (JCIM 2026)"
+    training_data_cutoff: "TDC Clearance_Microsome_AZ"
+
+  admet_ai:
+    tasks: ["t5_openadmet_hlm"]
+    paradigm: "chemprop_dmpnn_admet"
+    compute_tier: "cpu"
+    env_recipe: "configs/envs/tools/admet_cpu.yaml"
+    adapter_key: "admet_ai"
+    is_ranking_tool: true
+    is_cofolding: false
+    training_regime: "zero_shot_public"
+    arena_role: "primary_candidate"
+    score_direction: "lower"
+    primary_score_unit: "predicted_HLM_CLint"
+    pose_format: "none"
+    direct_label_snapshot: "tdc_clearance_microsome_az"
+    tier2_snapshot: "tdc_other_endpoints"
+    citation: "Swanson et al. (Bioinformatics 2024); OpenADMET-ExpansionRx (2026) Section 4.4"
+    training_data_cutoff: "TDC ADMET snapshot (multi-task)"
+
+  pksmart:
+    tasks: ["t5_openadmet_hlm"]
+    paradigm: "non_tdc_invivo_pk_predictor"
+    compute_tier: "cpu"
+    env_recipe: "configs/envs/tools/admet_cpu.yaml"
+    adapter_key: "pksmart"
+    is_ranking_tool: true
+    is_cofolding: false
+    training_regime: "zero_shot_public"
+    arena_role: "primary_candidate"
+    score_direction: "lower"
+    primary_score_unit: "predicted_invivo_CL"
+    pose_format: "none"
+    runner_command_env: "PKSMART_CMD"
+    direct_label_snapshot: null
+    tier2_snapshot: "pksmart_invivo_cl_1283"
+    citation: "PKSmart (J. Cheminform. 2025)"
+    training_data_cutoff: "Human in vivo CL (1,283 compounds; distinct from HLM CLint)"
+
+  smartcyp:
+    tasks: ["t5_openadmet_hlm"]
+    paradigm: "metabolic_softspot_diagnostic"
+    compute_tier: "cpu"
+    env_recipe: "configs/envs/tools/admet_cpu.yaml"
+    adapter_key: "smartcyp"
+    is_ranking_tool: false
+    is_cofolding: false
+    training_regime: "rule_and_dft_tables"
+    arena_role: "diagnostic_only"
+    score_direction: "none"
+    primary_score_unit: "diagnostic_only"
+    pose_format: "none"
+    jar_path_env: "SMARTCYP_JAR"
+    direct_label_snapshot: null
+    tier2_snapshot: null
+    citation: "Rydberg et al. (ACS Med. Chem. Lett. 2010)"
+    training_data_cutoff: "DFT activation energy lookup tables"
+
+  physchem_eccs_pfi:
+    tasks: ["t5_openadmet_hlm"]
+    paradigm: "deterministic_physchem_proxy"
+    compute_tier: "cpu"
+    env_recipe: "configs/envs/tools/admet_cpu.yaml"
+    adapter_key: "physchem_eccs_pfi"
+    is_ranking_tool: false
+    is_cofolding: false
+    training_regime: "deterministic_zero_label_proxy"
+    arena_role: "diagnostic_only"
+    score_direction: "none"
+    primary_score_unit: "diagnostic_only"
+    pose_format: "none"
+    proxy_note: >-
+      Uses RDKit cLogP, pfi_clogp_proxy = cLogP + aromatic_rings, and Dimorphite-DL pH 7.4
+      dominant protonation state (net_charge_ph74 and ionization_class_ph74 in
+      {acid, base, neutral, zwitterion}) with Varma (2015) in_silico_eccs_proxy rules using
+      MW <= 400 and TPSA <= 90 / HBD <= 2 permeability proxy (zero label training; omits
+      Henderson-Hasselbalch logD7.4 and measured Papp).
+    citation: "Varma et al. (2015); Handa & Bender (2025); Tess et al. (2023)"
+    training_data_cutoff: "not_applicable_deterministic_proxy"
+
+  t5_hist_hlm_lgbm:
+    tasks: ["t5_openadmet_hlm"]
+    paradigm: "in_domain_historical_lgbm"
+    compute_tier: "cpu"
+    env_recipe: "configs/envs/tools/admet_cpu.yaml"
+    adapter_key: "t5_hist_hlm_lgbm"
+    is_ranking_tool: true
+    is_cofolding: false
+    training_regime: "in_domain_historical"
+    arena_role: "optional_r2_contingency"
+    score_direction: "lower"
+    primary_score_unit: "predicted_HLM_CLint_log1p_inv"
+    pose_format: "none"
+    training_spec:
+      source_file: "t5_openadmet_hlm/dev_train_3759.csv"
+      target_transform: "log1p"
+      features: ["ecfp4_2048", "rdkit_2d_descriptors"]
+      cv_scheme: "5_fold_murcko_scaffold"
+      random_seed: 2025
+    citation: "OpenADMET-ExpansionRx (2026) Sections 3.3 and 4.4"
+    training_data_cutoff: "dev_train_3759.csv only (isolated under private_gt)"

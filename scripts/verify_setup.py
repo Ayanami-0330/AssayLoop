@@ -16,7 +16,13 @@ import subprocess
 import sys
 from pathlib import Path
 
-from assayloop import __version__, get_repo_root, load_data_paths, load_pilot_tasks
+from assayloop import (
+    __version__,
+    get_repo_root,
+    load_data_paths,
+    load_pilot_tasks,
+    load_pilot_tools,
+)
 from assayloop.utils.hashing import verify_data_manifest
 
 
@@ -89,15 +95,17 @@ def main(argv: list[str] | None = None) -> int:
         else:
             exists = "MISSING"
             missing_dirs.append(key)
-        print(f"  [{exists:7s}] [{scope:14s}] {key:14s} -> {directory}")
+        print(f"  [{exists:7s}] [{scope:16s}] {key:18s} -> {directory}")
 
     tasks_cfg = load_pilot_tasks()
     protocol = tasks_cfg["protocol"]
     tasks = tasks_cfg["tasks"]
+    tools_cfg = load_pilot_tools()
+    candidate_tools = tools_cfg.get("tools", {})
     print(
         f"\n[2/3] Pilot task config: {len(tasks)} tasks "
         f"(budget={protocol['rounds']}x{protocol['batch_size']}={protocol['total_budget']}): "
-        f"{', '.join(tasks.keys())}"
+        f"{', '.join(tasks.keys())} | Stage 2 candidate tools: {len(candidate_tools)}"
     )
 
     print("\n[3/3] Raw pilot dataset SHA-256 verification:")

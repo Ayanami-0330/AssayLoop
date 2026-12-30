@@ -1,0 +1,871 @@
+"""Pure-Python unit and regression tests for Stage 2 tools modules and audit CLI."""
+
+from __future__ import annotations
+
+import csv
+import importlib.util
+import json
+import sys
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import pytest
+
+from assayloop import get_repo_root, load_pilot_tools
+from assayloop.tools.adapters import build_tool_adapter, select_stratified_smoke_subset
+from assayloop.tools.adapters.admet import _infer_ph74_ionization, classify_varma_eccs_proxy
+from assayloop.tools.adapters.boltz2 import (
+    format_ligand_pdb_block,
+    inspect_boltz_confidence_metrics,
+    resolve_chain_msa_paths,
+    resolve_cif_chain_indices,
+)
+from assayloop.tools.adapters.historical_hlm import T5HistHlmLgbmAdapter
+from assayloop.tools.gates import (
+    align_scores_higher_is_better,
+    build_cpu_pruning_manifest,
+    compute_pairwise_positive_spearman,
+    estimate_prerun_cu_budget,
+    evaluate_checkpoint1,
+    evaluate_direct_overlap_gate,
+    evaluate_failure_rate_gate,
+    evaluate_reproducibility_gate,
+    evaluate_runtime_gate,
+    select_redundant_pruning,
+)
+from assayloop.tools.leakage import (
+    classify_danazol_overlap,
+    classify_three_tier_leakage,
+    load_target_filtered_snapshot_smiles,
+    run_task_leakage_audits,
+)
+from assayloop.tools.receptors import (
+    check_zn_his_coordination_geometry,
+    compute_shared_docking_box,
+    evaluate_receptor_gates,
+    extract_chain_sequences_from_pdb,
+    extract_cocrystal_ligand_lines,
+    measure_ion_distance_to_box,
+    parse_pdb_missing_pocket_atoms,
+    prepare_and_audit_candidate_receptors,
+)
+from assayloop.tools.reporting import render_stage2_audit_markdown, write_stage2_audit_reports
+from assayloop.tools.sanitizer import (
+    _extract_cif_scannable_text,
+    audit_tool_output_bundle,
+    build_forbidden_token_set,
+    sanitize_pdb_whitelist,
+    scan_text_for_leaks,
+    strip_cif_headers,
+    strip_sdf_header,
+)
+from assayloop.tools.schema import (
+    LabelFreeMolecule,
+    ToolScoreRow,
+    load_label_free_pool,
+    load_sanitizer_blacklist_tokens,
+    read_tool_output_bundle,
+    write_tool_output_bundle,
+)
+from assayloop.tools.stereo import (
+    aggregate_isomer_outcomes,
+    run_stereo_census,
+    summarize_ambiguous_14_groups,
+    summarize_stereo_census,
+)
+
+
+def _load_script_module(script_name: str) -> ModuleType:
+    script_path = get_repo_root() / "scripts" / script_name
+    spec = importlib.util.spec_from_file_location(
+        f"assayloop_stage2_script_{script_path.stem}", script_path
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _write_fake_gt(private_gt_dir: Path, task_id: str, rows: list[dict[str, Any]]) -> Path:
+    gt_dir = private_gt_dir / task_id
+    gt_dir.mkdir(parents=True, exist_ok=True)
+    gt_path = gt_dir / "ground_truth.csv"
+    fieldnames = [
+        "inchikey_27", "inchikey_14", "raw_id", "standardized_smiles", "raw_target_text",
+        "target_numeric", "target_modifier", "is_exact", "is_hit", "official_series", "date",
+        "stereo_spec_status", "needs_3d_stereo_enumeration", "is_ambiguous_14_group",
+        "ambiguous_14_group_id", "ambiguous_14_reason", "agg_avg_d60",
+    ]
+    with gt_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+    return gt_path
+
+
+def _sample_mol(
+    ik27: str = "AAAAAAAAAAAAAA-UHFFFAOYSA-N",
+    *,
+    needs_enum: bool = False,
+    amb_group: bool = False,
+    amb_group_id: str = "",
+    cluster_key: str = "C0",
+) -> LabelFreeMolecule:
+    return LabelFreeMolecule(
+        inchikey_27=ik27, inchikey_14=ik27[:14], standardized_smiles="CCO",
+        stereo_spec_status="unspecified" if needs_enum else "achiral_none",
+        needs_3d_stereo_enumeration=needs_enum, is_ambiguous_14_group=amb_group,
+        ambiguous_14_group_id=amb_group_id,
+        ambiguous_14_reason="mixed_spec" if amb_group else "", cluster_key=cluster_key,
+    )
+
+
+def _ok_row(
+    ik27: str,
+    score: float | None = -8.5,
+    *,
+    runtime: float = 2.0,
+    n_enum: int = 1,
+) -> ToolScoreRow:
+    return ToolScoreRow(
+        inchikey_27=ik27, status="ok", primary_score=score, mean_score=score,
+        n_isomers_enumerated=n_enum, n_isomers_succeeded=n_enum,
+        is_truncated=False, runtime_sec=runtime, error_code="",
+    )
+
+
+def test_top_level_imports_require_zero_heavy_packages() -> None:
+    heavy = ("rdkit", "torch", "lightgbm", "Bio")
+    assert all(name not in sys.modules for name in heavy)
+    import assayloop.tools.adapters.base  # noqa: F401
+    import assayloop.tools.gates  # noqa: F401
+    import assayloop.tools.reporting  # noqa: F401
+    import assayloop.tools.sanitizer  # noqa: F401
+    import assayloop.tools.schema  # noqa: F401
+
+    assert all(name not in sys.modules for name in heavy)
+
+
+def test_schema_whitelist_bundle_roundtrip_and_tamper_detection(tmp_path: Path) -> None:
+    gt_root = tmp_path / "private_gt"
+    _write_fake_gt(
+        gt_root, "t1_mmp8",
+        [{
+            "inchikey_27": "AAAAAAAAAAAAAA-UHFFFAOYSA-N", "inchikey_14": "AAAAAAAAAAAAAA",
+            "raw_id": "SANOFI_9991", "standardized_smiles": "CCO", "raw_target_text": "9.1",
+            "target_numeric": "9.1", "target_modifier": "=", "is_exact": "true", "is_hit": "true",
+            "official_series": "Aminoacid_SECRET", "date": "2004-06-15",
+            "stereo_spec_status": "achiral_none", "needs_3d_stereo_enumeration": "false",
+            "is_ambiguous_14_group": "false", "ambiguous_14_group_id": "",
+            "ambiguous_14_reason": "", "agg_avg_d60": "0",
+        }],
+    )
+    pool = load_label_free_pool(gt_root, "t1_mmp8", include_cluster_key=True)
+    assert len(pool) == 1
+    assert not hasattr(pool[0], "target_numeric")
+    for forbidden in ("target_numeric", "is_hit", "raw_target_text", "raw_id", "official_series"):
+        with pytest.raises(ValueError):
+            load_label_free_pool(gt_root, "t1_mmp8", extra_columns=[forbidden])
+    tokens = load_sanitizer_blacklist_tokens(gt_root, "t1_mmp8")
+    assert tokens["raw_id"] == ["SANOFI_9991"]
+
+    diag_bundle = tmp_path / "diag_bundle"
+    diag_row = _ok_row("AAAAAAAAAAAAAA-UHFFFAOYSA-N", None, runtime=0.2)
+    write_tool_output_bundle(
+        diag_bundle, task_id="t5_openadmet_hlm", tool_id="smartcyp",
+        rows=[diag_row], pose_format="none", require_primary_score=False,
+    )
+    loaded = read_tool_output_bundle(diag_bundle, verify_sha256=True)
+    assert loaded.rows[0].primary_score is None
+    assert loaded.manifest["require_primary_score"] is False
+    scores_path = diag_bundle / "scores.csv"
+    scores_path.write_text(scores_path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        read_tool_output_bundle(diag_bundle, verify_sha256=True)
+
+
+def test_sanitizer_t5_inchikey_safety_cif_no_hash_sdf_props_and_pdb_altloc(tmp_path: Path) -> None:
+    tools_cfg = load_pilot_tools()
+    san_cfg = tools_cfg["sanitizer"]
+    forbidden = build_forbidden_token_set(
+        private_gt_dir=None, task_id="t5_openadmet_hlm",
+        static_terms=san_cfg["static_forbidden_terms"],
+        pdb_ids=["1BZS", "4QKZ"], censor_tokens=san_cfg["censor_tokens"],
+    )
+    # Real T5 InChIKeys containing 'FXA' / 'MMP' inside block2 pass cleanly.
+    for safe_key in ("ZIUHCVPNGQILSW-FXAWDEMLSA-N", "XLWAZSRWMFGNIH-XMMPIXPASA-N"):
+        assert scan_text_for_leaks(safe_key, forbidden, source_label="scores.csv") == []
+    # Explicit target leaks remain blocked.
+    bad_hits = scan_text_for_leaks("data_fxa t2_fxa FXa MMP8 P22894", forbidden, source_label="s")
+    assert len(bad_hits) >= 4
+
+    # mmCIF without '#' divider keeps _atom_site coordinates while stripping metadata loop body.
+    cif_no_hash = (
+        "data_1BZS\n"
+        "loop_\n"
+        "_citation.id\n"
+        "_citation.title\n"
+        "primary 'Sanofi MMP8 crystal'\n"
+        "loop_\n"
+        "_atom_site.group_PDB\n"
+        "_atom_site.label_asym_id\n"
+        "ATOM A\n"
+        "HETATM LIG\n"
+    )
+    stripped_cif = strip_cif_headers(cif_no_hash, "TESTKEY")
+    assert "Sanofi" not in stripped_cif and "1BZS" not in stripped_cif
+    assert "_atom_site.group_PDB" in stripped_cif and "HETATM LIG" in stripped_cif
+
+    # SDF stripping removes third-party property blocks after M  END and scanner catches leaks.
+    sdf_props = (
+        "RAW_CPD\n  RDKit\ncomment\n  0  0  0\nM  END\n"
+        "> <SOURCE_ID>\nSANOFI_1BZS_MMP8\n\n$$$$\n"
+    )
+    cleaned_sdf = strip_sdf_header(sdf_props, "TESTKEY")
+    assert "SANOFI_1BZS_MMP8" not in cleaned_sdf and "SOURCE_ID" not in cleaned_sdf
+    poses_dir = tmp_path / "b" / "poses"
+    poses_dir.mkdir(parents=True)
+    (poses_dir / "TESTKEY.sdf").write_text(sdf_props, encoding="utf-8")
+    (poses_dir / "TESTKEY.cif").write_text(cif_no_hash, encoding="utf-8")
+    write_tool_output_bundle(
+        tmp_path / "b", task_id="t1_mmp8", tool_id="boltz2_conf",
+        rows=[_ok_row("TESTKEY", 0.7)], pose_format="boltz2_cif_and_sdf",
+    )
+    res_prop = audit_tool_output_bundle(
+        tmp_path / "b", expected_inchikeys={"TESTKEY"}, forbidden_tokens=forbidden,
+        manifest_exempt_keys=san_cfg["manifest_exempt_keys"],
+    )
+    assert res_prop["passed"] is False
+    joined = "\n".join(res_prop["issues"])
+    assert "1BZS" in joined and "sanofi" in joined.lower()
+
+    # PDB whitelist filters HETATM ions by chain and selects highest-occupancy altloc.
+    pdb_raw = (
+        "HEADER    1BZS\n"
+        "ATOM      1  CA AALA A   1       1.000   2.000   3.000  0.30 10.00           C\n"
+        "ATOM      2  CA BALA A   1       4.000   5.000   6.000  0.70 10.00           C\n"
+        "HETATM    3 ZN    ZN A 201       0.000   0.000   0.000  1.00 10.00          ZN\n"
+        "HETATM    4 ZN    ZN B 201       9.000   9.000   9.000  1.00 10.00          ZN\n"
+        "END\n"
+    )
+    clean_pdb = sanitize_pdb_whitelist(pdb_raw, allowed_het_resnames={"ZN"}, allowed_chains={"A"})
+    assert "4.000" in clean_pdb and "1.000" not in clean_pdb
+    assert "ZN A" in clean_pdb and "ZN B" not in clean_pdb
+    assert "B" not in clean_pdb.split("END")[0][16:17]
+
+
+def test_sanitizer_detects_missing_row_and_t5_dev_train_contamination(tmp_path: Path) -> None:
+    gt_root = tmp_path / "private_gt"
+    t5_dir = gt_root / "t5_openadmet_hlm"
+    t5_dir.mkdir(parents=True)
+    ik_ok, ik_missing, ik_dev = (
+        "CCCCCCCCCCCCCC-UHFFFAOYSA-N",
+        "EEEEEEEEEEEEEE-UHFFFAOYSA-N",
+        "DDDDDDDDDDDDDD-UHFFFAOYSA-N",
+    )
+    with (t5_dir / "dev_train_3759.csv").open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=["inchikey_27"])
+        writer.writeheader()
+        writer.writerow({"inchikey_27": ik_dev})
+    bundle_dir = tmp_path / "t5_openadmet_hlm" / "admet_ai"
+    write_tool_output_bundle(
+        bundle_dir, task_id="t5_openadmet_hlm", tool_id="admet_ai",
+        rows=[_ok_row(ik_ok, 10.0), _ok_row(ik_dev, 5.0)], pose_format="none",
+    )
+    res = audit_tool_output_bundle(
+        bundle_dir, expected_inchikeys={ik_ok, ik_missing},
+        forbidden_tokens={}, private_gt_dir=gt_root,
+    )
+    assert res["passed"] is False
+    assert res["dev_train_overlap_count"] == 1
+    assert any("Missing 1 expected" in msg for msg in res["issues"])
+
+
+def test_gates_config_driven_thresholds_and_contingency_isolation() -> None:
+    cfg = load_pilot_tools()
+    gates_cfg, budget_cfg = cfg["gates"], cfg["budget_and_checkpoint1"]
+    keys = [f"K{i:02d}" for i in range(12)]
+    base = {k: float(i) for i, k in enumerate(keys)}
+    assert align_scores_higher_is_better({"a": -9.0}, "lower")["a"] == 9.0
+    matrix = compute_pairwise_positive_spearman(
+        {"t_a": base, "t_pos": {k: v * 2 for k, v in base.items()},
+         "t_neg": {k: -v for k, v in base.items()}, "t_hist": base},
+        {"t_a": "higher", "t_pos": "higher", "t_neg": "higher", "t_hist": "higher"},
+        min_shared=int(gates_cfg["redundancy"]["min_shared_samples"]),
+    )
+    prune = select_redundant_pruning(
+        matrix,
+        {
+            "t_a": {"training_regime": "zero_shot_public", "failure_rate": 0.01},
+            "t_pos": {"training_regime": "zero_shot_public", "failure_rate": 0.08},
+            "t_neg": {"training_regime": "zero_shot_public", "failure_rate": 0.02},
+            "t_hist": {"training_regime": "in_domain_historical", "failure_rate": 0.0},
+        },
+        redundancy_cfg=gates_cfg["redundancy"],
+    )
+    assert "t_pos" in prune["pruned_tools"] and "t_neg" not in prune["pruned_tools"]
+
+    ov_hi = evaluate_direct_overlap_gate(
+        6, 100, ["IK1"], overlap_cfg=gates_cfg["direct_label_overlap"]
+    )
+    assert ov_hi["passed"] is False and ov_hi["decision"] == "exclude_gt_5pct"
+    pm = build_cpu_pruning_manifest({"t1_mmp8": {"boltz2_aff": {"gate4_direct_overlap": ov_hi}}})
+    assert pm["by_task"]["t1_mmp8"]["boltz2_aff"]["eligible_for_gpu_smoke"] is False
+
+    f_cfg = gates_cfg["failure_rate"]
+    r_cfg = gates_cfg["runtime"]
+    assert evaluate_failure_rate_gate(3, 20, is_cofolding=True, failure_cfg=f_cfg)["passed"]
+    assert not evaluate_failure_rate_gate(4, 20, is_cofolding=True, failure_cfg=f_cfg)["passed"]
+    assert evaluate_runtime_gate(89.0, is_cofolding=True, runtime_cfg=r_cfg)["passed"]
+    assert not evaluate_runtime_gate(31.0, is_cofolding=False, runtime_cfg=r_cfg)["passed"]
+
+    # Override reproducibility threshold directly via config dict.
+    run_a = [_ok_row(f"M{i}", 0.50 + i * 0.04) for i in range(10)]
+    run_b = [_ok_row(f"M{i}", 0.50 + i * 0.04 + (0.015 if i == 9 else 0.001)) for i in range(10)]
+    repro_cfg = gates_cfg["reproducibility"]
+    assert evaluate_reproducibility_gate(run_a, run_b, mode="cofolding", repro_cfg=repro_cfg)[
+        "passed"
+    ]
+    strict_repro = {**repro_cfg, "cofolding_max_abs_diff_iptm": 0.01}
+    assert not evaluate_reproducibility_gate(
+        run_a, run_b, mode="cofolding", repro_cfg=strict_repro
+    )["passed"]
+
+    # Budget excludes pruned tools.
+    budget = estimate_prerun_cu_budget(
+        isomer_counts_by_task={"t1_mmp8": 700},
+        measured_sec_per_isomer={"t1_mmp8": {"boltz2_conf": 40.0, "boltz2_aff": 80.0}},
+        tool_compute_tiers={"boltz2_conf": "L4", "boltz2_aff": "L4"},
+        budget_cfg=budget_cfg,
+        admitted_tool_ids_by_task={"t1_mmp8": ["boltz2_conf"]},
+    )
+    assert len(budget["breakdown"]) == 1 and len(budget["excluded_from_budget"]) == 1
+
+    # Optional historical contingency tool must not satisfy zero-shot primary ranking quota.
+    cp1_hold = evaluate_checkpoint1(
+        locked_receptors={"t1_mmp8": "4QKZ", "t2_fxa": "3KL6"},
+        admitted_tools_by_task={
+            "t5_openadmet_hlm": [
+                {
+                    "tool_id": "maplight_gnn",
+                    "is_ranking_tool": True,
+                    "arena_role": "primary_candidate",
+                },
+                {
+                    "tool_id": "t5_hist_hlm_lgbm",
+                    "is_ranking_tool": True,
+                    "arena_role": "optional_r2_contingency",
+                },
+                {"tool_id": "smartcyp", "is_ranking_tool": False, "arena_role": "diagnostic_only"},
+            ]
+        },
+        smoke_sanitization_passed=True, smoke_reproducibility_passed=True,
+        budget_summary=budget, budget_cfg=budget_cfg,
+    )
+    assert cp1_hold["status"] == "HOLD"
+
+
+def test_stereo_affirmative_fields_and_receptor_gates() -> None:
+    cfg = load_pilot_tools()
+    mols = [
+        _sample_mol(
+            "IK100000000001-UHFFFAOYSA-N", needs_enum=True, amb_group=True, amb_group_id="G1"
+        ),
+        _sample_mol(
+            "IK100000000002-UHFFFAOYSA-N", needs_enum=True, amb_group=True, amb_group_id="G1"
+        ),
+        _sample_mol("IK100000000003-UHFFFAOYSA-N", needs_enum=True),
+    ]
+    fake_map = {0: (8, False, 8, False), 1: (8, True, 16, False), 2: (7, False, 12, True)}
+    idx_box = {"i": 0}
+
+    def fake_enum(_smi: str, **_kw: Any) -> dict[str, Any]:
+        k, tr, th, ov = fake_map[idx_box["i"]]
+        idx_box["i"] += 1
+        return {
+            "status": "ok", "error_code": "", "isomer_smiles": [f"C{j}" for j in range(k)],
+            "n_probe_enumerated": 9 if tr else k, "n_isomers_kept": k, "is_truncated": tr,
+            "theoretical_count": th, "unflagged_theoretical_overflow": ov,
+        }
+
+    census = run_stereo_census(mols, stereo_cfg=cfg["stereo_enumeration"], enumerator_fn=fake_enum)
+    summary = summarize_stereo_census(census["entries"])
+    assert summary["unflagged_theoretical_overflow_count"] == 1
+    assert summary["bucket_conserved"] is True
+    assert aggregate_isomer_outcomes(
+        [{"status": "ok", "score": -8.0, "runtime_sec": 2.0}],
+        score_direction="lower", n_isomers_enumerated=1, is_truncated=False,
+    )["primary_score"] == -8.0
+    assert summarize_ambiguous_14_groups(
+        mols, {"IK100000000001-UHFFFAOYSA-N": -9.0, "IK100000000002-UHFFFAOYSA-N": -7.5}
+    )[0]["score_spread"] == 1.5
+
+    qg = cfg["receptors"]["quality_gates"]
+    unprot_pdb = (
+        "ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00 10.00           C\n"
+        "ATOM      2  NE2 HIS A 101       2.050   0.000   0.000  1.00 10.00           N\n"
+        "ATOM      3  NE2 HIS A 105       0.000   2.100   0.000  1.00 10.00           N\n"
+        "ATOM      4  NE2 HIS A 111       0.000   0.000   2.080  1.00 10.00           N\n"
+        "HETATM    5 ZN    ZN A 201       0.000   0.000   0.000  1.00 10.00          ZN\n"
+    )
+    assert check_zn_his_coordination_geometry(unprot_pdb, quality_gates=qg)["passed"] is False
+    prot_ok = unprot_pdb + (
+        "ATOM      6  HA  ALA A   1       0.500   0.500   0.500  1.00 10.00           H\n"
+    )
+    assert check_zn_his_coordination_geometry(prot_ok, quality_gates=qg)["passed"] is True
+    assert extract_chain_sequences_from_pdb(unprot_pdb) == {"A": "A"}
+    box = compute_shared_docking_box(
+        [(0.0, 0.0, 0.0), (10.0, 0.0, 0.0)], max_pool_rg=8.0, quality_gates=qg
+    )
+    assert box["size_x"] == pytest.approx(23.2)
+    na_pdb = unprot_pdb + (
+        "HETATM    7 NA    NA A 300       3.000   4.000   0.000  1.00 10.00          NA\n"
+    )
+    assert measure_ion_distance_to_box(na_pdb, "NA", box)["count"] == 1
+    rem_pdb = (
+        "REMARK 465     GLY A   1\n"
+        "REMARK 470     LYS A   1    CE  NZ\n" + unprot_pdb
+    )
+    miss = parse_pdb_missing_pocket_atoms(rem_pdb, [(0.0, 0.0, 0.0)], pocket_cutoff_angstrom=8.0)
+    assert miss["missing_pocket_heavy_atoms"] == 3
+
+    # Missing ligand_smiles causes Gate 2 to fail explicitly.
+    g2_missing = evaluate_receptor_gates(
+        {
+            "r_work": 0.17, "r_free": 0.19, "missing_pocket_heavy_atoms": 0,
+            "exact_27_overlap_count": 0, "ambiguous_14_overlap_count": 0,
+            "ligand_smiles_resolved": False, "zn_his_geometry_passed": True,
+            "redock_rmsd_angstrom": 1.0,
+        },
+        quality_gates=qg, require_zn_check=True,
+    )
+    assert g2_missing["gate2_exact_zero_overlap"] is False
+
+
+def test_leakage_target_isolation_and_boltz2_helpers(tmp_path: Path) -> None:
+    cfg = load_pilot_tools()
+    ov_cfg = cfg["gates"]["direct_label_overlap"]
+    snap_dir = tmp_path / "snaps"
+    snap_dir.mkdir()
+    shared = snap_dir / "crossdocked.csv"
+    shared.write_text("smiles,uniprot_id\nCCO,P22894\nCCN,P00742\n", encoding="utf-8")
+    assert load_target_filtered_snapshot_smiles(
+        snap_dir, "crossdocked", task_id="t1_mmp8", uniprot_id="P22894", require_target_filter=True
+    ) == ["CCO"]
+    no_target = snap_dir / "no_target.csv"
+    no_target.write_text("smiles\nCCO\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="uniprot_id"):
+        load_target_filtered_snapshot_smiles(
+            snap_dir, "no_target", task_id="t1_mmp8",
+            uniprot_id="P22894", require_target_filter=True,
+        )
+
+    m_exact = _sample_mol("AAAAAAAAAAAAAA-BBBBBBBBBB-N")
+    assert classify_danazol_overlap(
+        m_exact.inchikey_27, m_exact.inchikey_14, False,
+        pool_27={m_exact.inchikey_27}, pool_by_14={m_exact.inchikey_14: [m_exact]},
+    ) == "exact_27"
+    leak = classify_three_tier_leakage(
+        task_id="t1_mmp8", tool_id="metalprognet", pool_molecules=[m_exact],
+        direct_label_records=[], overlap_cfg=ov_cfg, template_2d_max_tanimoto=[0.42],
+    )
+    assert leak["tier3_template_similarity_2d_part1"]["quantiles"]["p50"] == 0.42
+    # Missing snapshots on task audits stay marked uncertified.
+    audits = run_task_leakage_audits(
+        task_id="t1_mmp8", tool_configs={"metalprognet": cfg["tools"]["metalprognet"]},
+        pool_molecules=[m_exact], snapshots_dir=None, overlap_cfg=ov_cfg, uniprot_id="P22894",
+    )
+    assert audits["metalprognet"]["gate4_direct_overlap"]["decision"] == "missing_snapshot"
+
+    # Boltz-2 per-chain heterodimer MSA files, dynamic CIF indices, authentic keys, and PDB col 22.
+    msa_dir = tmp_path / "msa"
+    msa_dir.mkdir()
+    (msa_dir / "msa_A.csv").write_text("key,sequence\n0,AAA\n", encoding="utf-8")
+    with pytest.raises(FileNotFoundError, match="missing chains"):
+        resolve_chain_msa_paths(msa_dir, ["A", "B"])
+    (msa_dir / "msa_B.csv").write_text("key,sequence\n0,BBB\n", encoding="utf-8")
+    assert set(resolve_chain_msa_paths(msa_dir, ["A", "B"]).keys()) == {"A", "B"}
+
+    cif_txt = (
+        "loop_\n_atom_site.group_PDB\n_atom_site.auth_asym_id\n"
+        "ATOM B\nATOM A\nHETATM LIG\n"
+    )
+    p_idx, l_idx = resolve_cif_chain_indices(cif_txt, ["A", "B"], "LIG")
+    assert p_idx == [1, 0] and l_idx == 2
+    conf = inspect_boltz_confidence_metrics(
+        {"pair_chains_iptm": {"2": {"0": 0.6, "1": 0.8}, "0": {"2": 0.3}, "1": {"2": 0.5}},
+         "ligand_iptm": 0.75, "complex_plddt": 0.9, "complex_iplddt": 0.88,
+         "complex_pde": 0.4, "complex_ipde": 0.9},
+        protein_chain_indices=p_idx, ligand_chain_index=l_idx,
+    )
+    assert conf["pair_chains_iptm_l2p"] == pytest.approx(0.7)
+    assert conf["complex_ipde"] == pytest.approx(0.9)
+    assert "pae_interaction" not in conf
+    pdb_blk = format_ligand_pdb_block(
+        [{"serial": 1, "name": "C1", "x": 1.0, "y": 2.0, "z": 3.0, "element": "C"}]
+    )
+    assert pdb_blk.splitlines()[0][21] == "L"
+
+    # Reporting, adapters, and CLI smoke using affirmative --no-network flag.
+    sample_report = {
+        "metadata": {"phase": "cpu", "assayloop_version": "0.1.0", "reference_gpu": "L4"},
+        "stereo_summary": {}, "receptors": {}, "leakage": {"t1_mmp8": {"metalprognet": leak}},
+        "cpu_pruning_manifest": build_cpu_pruning_manifest({"t1_mmp8": {"metalprognet": leak}}),
+        "sanitization": {}, "budget": {}, "checkpoint1": {"status": "HOLD", "checks": {}},
+    }
+    md = render_stage2_audit_markdown(sample_report)
+    assert "Eligible for GPU Smoke" in md
+    assert write_stage2_audit_reports(sample_report, tmp_path / "rep")["md_path"].is_file()
+    assert len(select_stratified_smoke_subset([m_exact], sample_size=1, seed=7)) == 1
+    assert isinstance(
+        build_tool_adapter("t5_hist_hlm_lgbm", cfg["tools"]["t5_hist_hlm_lgbm"]),
+        T5HistHlmLgbmAdapter,
+    )
+    cli = _load_script_module("run_stage2_audit.py")
+    assert cli.build_parser().parse_args(["--phase", "cpu", "--no-network"]).enable_network is False
+
+
+def test_sanitizer_multiline_cif_dual_chain_ter_and_details_json(tmp_path: Path) -> None:
+    tools_cfg = load_pilot_tools()
+    san_cfg = tools_cfg["sanitizer"]
+    forbidden = build_forbidden_token_set(
+        private_gt_dir=None, task_id="t1_mmp8",
+        static_terms=san_cfg["static_forbidden_terms"],
+        pdb_ids=["4QKZ"], censor_tokens=san_cfg["censor_tokens"],
+    )
+    cif_multiline = (
+        "data_4QKZ\n"
+        "_struct.title\n"
+        "'MMP8 complex 4QKZ'\n"
+        "_struct_keywords.text\n"
+        ";Crystal structure of human MMP-8\n"
+        "complexed with QZK\n"
+        ";\n"
+        "loop_\n"
+        "_atom_site.group_PDB\n"
+        "_atom_site.label_asym_id\n"
+        "ATOM A\n"
+        "HETATM LIG\n"
+    )
+    scannable = _extract_cif_scannable_text(cif_multiline)
+    assert "MMP8 complex 4QKZ" in scannable and "complexed with QZK" in scannable
+    hits = scan_text_for_leaks(scannable, forbidden, source_label="pose.cif")
+    assert any("4QKZ" in h for h in hits) and any("mmp-8" in h.lower() for h in hits)
+    stripped = strip_cif_headers(cif_multiline, "ANON")
+    assert "4QKZ" not in stripped and "QZK" not in stripped and "MMP-8" not in stripped
+    assert "_atom_site.group_PDB" in stripped and "HETATM LIG" in stripped
+
+    dual_pdb = (
+        "ATOM      1  CA AALA A   1       1.000   2.000   3.000  0.30 10.00           C\n"
+        "ATOM      2  CA BALA A   1       4.000   5.000   6.000  0.70 10.00           C\n"
+        "TER       3      ALA A   1\n"
+        "ATOM      4  CA  GLY B  10       7.000   8.000   9.000  1.00 10.00           C\n"
+        "TER       5      GLY B  10\n"
+        "ATOM      6  CA  SER C   2       0.000   0.000   0.000  1.00 10.00           C\n"
+        "TER\n"
+        "HETATM    7 CA    CA A 201       1.000   1.000   1.000  1.00 10.00          CA\n"
+        "HETATM    8 ZN    ZN B 202       2.000   2.000   2.000  1.00 10.00          ZN\n"
+        "HETATM    9 ZN    ZN C 203       9.000   9.000   9.000  1.00 10.00          ZN\n"
+        "END\n"
+    )
+    clean_lines = sanitize_pdb_whitelist(
+        dual_pdb, allowed_het_resnames={"CA", "ZN"}, allowed_chains={"A", "B"}
+    ).splitlines()
+    assert len(clean_lines) == 7
+    assert clean_lines[0].startswith("ATOM") and "4.000" in clean_lines[0]
+    assert clean_lines[1].startswith("TER") and " A " in clean_lines[1]
+    assert clean_lines[2].startswith("ATOM") and " B " in clean_lines[2]
+    assert clean_lines[3].startswith("TER") and " B " in clean_lines[3]
+    assert clean_lines[4].startswith("HETATM") and "CA A" in clean_lines[4]
+    assert clean_lines[5].startswith("HETATM") and "ZN B" in clean_lines[5]
+    assert clean_lines[6] == "END"
+
+    det_bundle = tmp_path / "smartcyp_bundle"
+    det_bundle.mkdir()
+    details_path = det_bundle / "details.json"
+    details_path.write_text('{"note": "leaked 4QKZ"}\n', encoding="utf-8")
+    write_tool_output_bundle(
+        det_bundle, task_id="t5_openadmet_hlm", tool_id="smartcyp",
+        rows=[_ok_row("TESTKEY", None, runtime=0.1)], pose_format="none",
+        require_primary_score=False,
+    )
+    audit_res = audit_tool_output_bundle(
+        det_bundle, expected_inchikeys={"TESTKEY"}, forbidden_tokens=forbidden,
+        manifest_exempt_keys=san_cfg["manifest_exempt_keys"],
+    )
+    assert audit_res["passed"] is False
+    assert any("details.json" in msg and "4QKZ" in msg for msg in audit_res["issues"])
+    details_path.write_text('{"note": "tampered"}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="details.json SHA-256 mismatch"):
+        read_tool_output_bundle(det_bundle, verify_sha256=True)
+
+    unverified_bundle = tmp_path / "unverified_details"
+    write_tool_output_bundle(
+        unverified_bundle, task_id="t5_openadmet_hlm", tool_id="smartcyp",
+        rows=[_ok_row("TESTKEY", None, runtime=0.1)], pose_format="none",
+        require_primary_score=False,
+    )
+    (unverified_bundle / "details.json").write_text("{}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Unverified details.json"):
+        read_tool_output_bundle(unverified_bundle, verify_sha256=True)
+
+
+def test_cocrystal_ligand_filter_offline_rg_and_varma_eccs_classes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw_lig = (
+        "HETATM    1  C1 AQZK A 301       1.000   2.000   3.000  0.25 10.00           C\n"
+        "HETATM    2  C1 BQZK A 301       4.000   5.000   6.000  0.75 10.00           C\n"
+        "HETATM    3  C1  QZK B 301       9.000   9.000   9.000  1.00 10.00           C\n"
+    )
+    filtered = extract_cocrystal_ligand_lines(raw_lig, "QZK", allowed_chains={"A"})
+    assert len(filtered) == 1
+    assert "4.000" in filtered[0] and filtered[0][16] == " "
+
+    import assayloop.tools.receptors as receptors_mod
+
+    called = {"rg": False}
+
+    def fake_find_spec(name: str) -> object | None:
+        return object() if name == "rdkit" else None
+
+    def fake_max_rg(smiles_list: Any) -> float:
+        called["rg"] = True
+        assert list(smiles_list) == ["CCO"]
+        return 7.5
+
+    monkeypatch.setattr(receptors_mod.importlib.util, "find_spec", fake_find_spec)
+    monkeypatch.setattr(receptors_mod, "_estimate_pool_max_rg", fake_max_rg)
+    cfg = load_pilot_tools()
+    rec_res = prepare_and_audit_candidate_receptors(
+        task_id="t1_mmp8", receptor_cfg=cfg["receptors"]["t1_mmp8"],
+        quality_gates=cfg["receptors"]["quality_gates"],
+        pool_molecules=[_sample_mol("AAAAAAAAAAAAAA-UHFFFAOYSA-N")],
+        receptors_root=tmp_path / "receptors", enable_network=False,
+    )
+    assert called["rg"] is True and len(rec_res) == 4
+
+    assert classify_varma_eccs_proxy(
+        mw=350.0, ionization_class="acid", tpsa=60.0, hbd=1
+    ) == "ECCS_1A_proxy"
+    assert classify_varma_eccs_proxy(
+        mw=450.0, ionization_class="zwitterion", tpsa=60.0, hbd=2
+    ) == "ECCS_1B_proxy"
+    assert classify_varma_eccs_proxy(
+        mw=500.0, ionization_class="base", tpsa=70.0, hbd=1
+    ) == "ECCS_2_proxy"
+    assert classify_varma_eccs_proxy(
+        mw=320.0, ionization_class="acid", tpsa=120.0, hbd=3
+    ) == "ECCS_3A_proxy"
+    assert classify_varma_eccs_proxy(
+        mw=480.0, ionization_class="zwitterion", tpsa=110.0, hbd=1
+    ) == "ECCS_3B_proxy"
+    assert classify_varma_eccs_proxy(
+        mw=300.0, ionization_class="neutral", tpsa=95.0, hbd=1
+    ) == "ECCS_4_proxy"
+    with pytest.raises(ValueError, match="Unsupported ionization_class"):
+        classify_varma_eccs_proxy(mw=300.0, ionization_class="unknown", tpsa=50.0, hbd=1)
+
+    class _FakeAtom:
+        def __init__(self, charge: int) -> None:
+            self._charge = charge
+
+        def GetFormalCharge(self) -> int:
+            return self._charge
+
+    class _FakeMol:
+        def __init__(self, charges: list[int]) -> None:
+            self._charges = charges
+
+        def GetAtoms(self) -> list[_FakeAtom]:
+            return [_FakeAtom(c) for c in self._charges]
+
+    class _FakeChem:
+        @staticmethod
+        def MolFromSmiles(smi: str) -> _FakeMol:
+            mapping = {"A": [-1], "B": [1], "Z": [1, -1], "N": [0]}
+            return _FakeMol(mapping[smi])
+
+    assert _infer_ph74_ionization("A", _FakeChem, lambda s, **_kw: [s]) == ("acid", -1)
+    assert _infer_ph74_ionization("B", _FakeChem, lambda s, **_kw: [s]) == ("base", 1)
+    assert _infer_ph74_ionization("Z", _FakeChem, lambda s, **_kw: [s]) == ("zwitterion", 0)
+    assert _infer_ph74_ionization("N", _FakeChem, lambda s, **_kw: [s]) == ("neutral", 0)
+
+
+def _write_fake_pose_bundle(
+    bundle_dir: Path,
+    task_id: str,
+    tool_id: str,
+    rows: list[ToolScoreRow],
+    pose_format: str,
+) -> None:
+    poses_dir = bundle_dir / "poses"
+    if pose_format != "none":
+        poses_dir.mkdir(parents=True, exist_ok=True)
+        for row in rows:
+            if pose_format == "sdf":
+                (poses_dir / f"{row.inchikey_27}.sdf").write_text(
+                    f"{row.inchikey_27}\n  RDKit\n\n  0  0  0\nM  END\n$$$$\n", encoding="utf-8"
+                )
+            elif pose_format == "boltz2_cif_and_sdf":
+                (poses_dir / f"{row.inchikey_27}.cif").write_text(
+                    f"data_{row.inchikey_27}\n_atom_site.group_PDB ATOM\n", encoding="utf-8"
+                )
+                (poses_dir / f"{row.inchikey_27}_ligand.sdf").write_text(
+                    f"{row.inchikey_27}\n  RDKit\n\n  0  0  0\nM  END\n$$$$\n", encoding="utf-8"
+                )
+    write_tool_output_bundle(
+        bundle_dir, task_id=task_id, tool_id=tool_id, rows=rows, pose_format=pose_format
+    )
+
+
+def test_cli_aggregate_only_persisted_repro_redundancy_and_lock_receptor(tmp_path: Path) -> None:
+    data_root = tmp_path / "data"
+    out_dir = data_root / "reports" / "stage2_audit"
+    keys = [f"TESTKEY{i:07d}-UHFFFAOYSA-N" for i in range(12)]
+    gt_rows = [
+        {
+            "inchikey_27": k, "inchikey_14": k[:14], "raw_id": f"RAW_{i}",
+            "standardized_smiles": "CCO", "raw_target_text": "7.0", "target_numeric": "7.0",
+            "target_modifier": "=", "is_exact": "true", "is_hit": "false",
+            "official_series": "SER_SECRET", "date": "2004-06-15",
+            "stereo_spec_status": "achiral_none", "needs_3d_stereo_enumeration": "false",
+            "is_ambiguous_14_group": "false", "ambiguous_14_group_id": "",
+            "ambiguous_14_reason": "", "agg_avg_d60": "0",
+        }
+        for i, k in enumerate(keys)
+    ]
+    _write_fake_gt(data_root / "private_gt", "t1_mmp8", gt_rows)
+
+    cand_4qkz = data_root / "receptors" / "t1_mmp8" / "candidates_clean" / "4QKZ"
+    cand_3tt4 = data_root / "receptors" / "t1_mmp8" / "candidates_clean" / "3TT4"
+    cand_4qkz.mkdir(parents=True)
+    cand_3tt4.mkdir(parents=True)
+    for fname in (
+        "receptor_clean.pdb", "receptor_clean.pdbqt", "docking_box.json", "chain_sequences.json"
+    ):
+        (cand_4qkz / fname).write_text("ok\n", encoding="utf-8")
+        (cand_3tt4 / fname).write_text("ok\n", encoding="utf-8")
+
+    out_dir.mkdir(parents=True)
+    (out_dir / "stage2_cpu_audit_report.json").write_text(
+        json.dumps({"receptors": {"t1_mmp8": [
+            {"pdb_id": "4QKZ", "all_passed": True}, {"pdb_id": "3TT4", "all_passed": False},
+        ]}}),
+        encoding="utf-8",
+    )
+    eligible_set = {"unidock_vina", "gnina_1_3", "boltz2_conf"}
+    all_t1_tools = (
+        "unidock_vina", "gnina_1_3", "boltz2_conf", "boltz2_aff", "autodock4zn", "metalprognet"
+    )
+    eligible = {tid: {"eligible_for_gpu_smoke": tid in eligible_set} for tid in all_t1_tools}
+    (out_dir / "cpu_pruning_manifest.json").write_text(
+        json.dumps({"by_task": {"t1_mmp8": eligible}}), encoding="utf-8"
+    )
+    repro_dir = out_dir / "repro"
+    repro_dir.mkdir()
+    for tool_id, pose_fmt, score_seq in (
+        ("unidock_vina", "sdf", [float(-i) for i in range(12)]),
+        ("gnina_1_3", "sdf", [float(i if i % 2 == 0 else 11 - i) for i in range(12)]),
+        ("boltz2_conf", "boltz2_cif_and_sdf", [0.5 + 0.02 * ((i * 5) % 12) for i in range(12)]),
+    ):
+        rows = [_ok_row(k, score_seq[i], runtime=1.0) for i, k in enumerate(keys)]
+        _write_fake_pose_bundle(
+            data_root / "tool_outputs_smoke" / "t1_mmp8" / tool_id,
+            "t1_mmp8", tool_id, rows, pose_fmt,
+        )
+        (repro_dir / f"t1_mmp8__{tool_id}.json").write_text(
+            json.dumps({"passed": True}), encoding="utf-8"
+        )
+        if tool_id != "boltz2_conf":
+            _write_fake_pose_bundle(
+                out_dir / "redundancy" / "t1_mmp8" / tool_id,
+                "t1_mmp8", tool_id, rows, pose_fmt,
+            )
+
+    cli = _load_script_module("run_stage2_audit.py")
+    assert cli.main([
+        "--lock-receptor", "t1_mmp8=4QKZ",
+        "--data-root", str(data_root), "--output-dir", str(out_dir),
+    ]) == 0
+    for fname in (
+        "receptor_clean.pdb", "receptor_clean.pdbqt", "docking_box.json", "chain_sequences.json"
+    ):
+        assert (data_root / "receptors" / "t1_mmp8" / fname).is_file()
+    with pytest.raises(ValueError, match="did not pass Gates 1-3"):
+        cli.main([
+            "--lock-receptor", "t1_mmp8=3TT4",
+            "--data-root", str(data_root), "--output-dir", str(out_dir),
+        ])
+
+    # Create t2_fxa receptor placeholder so checkpoint1 passes both receptors.
+    t2_rec = data_root / "receptors" / "t2_fxa"
+    t2_rec.mkdir(parents=True)
+    (t2_rec / "receptor_clean.pdb").write_text("ok\n", encoding="utf-8")
+    rc = cli.main([
+        "--phase", "gpu_smoke", "--aggregate-only", "--tasks", "t1_mmp8",
+        "--data-root", str(data_root), "--output-dir", str(out_dir),
+    ])
+    assert rc == 0
+    audit_json = json.loads((out_dir / "stage2_audit_report.json").read_text(encoding="utf-8"))
+    assert audit_json["checkpoint1"]["status"] == "PASS"
+    assert all(
+        audit_json["reproducibility"]["t1_mmp8"][t]["passed"]
+        for t in ("unidock_vina", "gnina_1_3", "boltz2_conf")
+    )
+    assert all(item["compute_tier"] == "L4" for item in audit_json["budget"]["breakdown"])
+    rho_matrix = audit_json["redundancy"]["t1_mmp8"]["matrix"]
+    assert rho_matrix["gnina_1_3"]["unidock_vina"]["n_shared"] == 12
+
+
+def test_persist_cpu_state_merges_across_isolated_cpu_runs(tmp_path: Path) -> None:
+    cli = _load_script_module("run_stage2_audit.py")
+    out_dir = tmp_path / "stage2_audit"
+    cli._persist_cpu_state(
+        out_dir,
+        {
+            "by_task": {
+                "t1_mmp8": {
+                    "autodock4zn": {"eligible_for_gpu_smoke": True, "reason": "clean"},
+                    "boltz2_aff": {
+                        "eligible_for_gpu_smoke": False, "reason": "overlap > 5%"
+                    },
+                }
+            },
+            "excluded_gpu_pairs": [
+                {"task_id": "t1_mmp8", "tool_id": "boltz2_aff", "reason": "overlap > 5%"}
+            ],
+        },
+        {"t1_mmp8": {"IK1-UHFFFAOYSA-N": {"n_isomers_kept": 2, "is_truncated": False}}},
+        {"t1_mmp8": {"autodock4zn": {"passed": True}}},
+    )
+    cli._persist_cpu_state(
+        out_dir,
+        {
+            "by_task": {
+                "t5_openadmet_hlm": {
+                    "admet_ai": {"eligible_for_gpu_smoke": True, "reason": "clean"},
+                },
+                "t1_mmp8": {
+                    "boltz2_aff": {
+                        "eligible_for_gpu_smoke": False, "reason": "overlap > 5%"
+                    },
+                },
+            },
+            "excluded_gpu_pairs": [
+                {"task_id": "t1_mmp8", "tool_id": "boltz2_aff", "reason": "overlap > 5%"}
+            ],
+        },
+        {},
+        {"t5_openadmet_hlm": {"admet_ai": {"passed": True}}},
+    )
+    pruning = json.loads((out_dir / "cpu_pruning_manifest.json").read_text(encoding="utf-8"))
+    stereo = json.loads((out_dir / "stereo_census.json").read_text(encoding="utf-8"))
+    repro = json.loads((out_dir / "cpu_reproducibility.json").read_text(encoding="utf-8"))
+    assert set(pruning["by_task"]["t1_mmp8"]) == {"autodock4zn", "boltz2_aff"}
+    assert "admet_ai" in pruning["by_task"]["t5_openadmet_hlm"]
+    assert len(pruning["excluded_gpu_pairs"]) == 1
+    assert "IK1-UHFFFAOYSA-N" in stereo["t1_mmp8"]
+    assert repro["t1_mmp8"]["autodock4zn"]["passed"] is True
+    assert repro["t5_openadmet_hlm"]["admet_ai"]["passed"] is True

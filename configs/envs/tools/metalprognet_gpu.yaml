@@ -1,0 +1,16 @@
+# Isolated Colab GPU environment recipe for MetalProGNet.
+# Contains installation and weight SHA metadata only; gate thresholds live in pilot_tools.yaml.
+
+env_name: metalprognet_gpu
+compute_tier: gpu
+python_version: "3.7"
+tools:
+  - metalprognet
+install_commands:
+  - "git clone --depth 1 https://github.com/zjujdj/MetalProGNet.git /opt/metalprognet"
+  - "echo 'Download dgl430_py37_gpu.tar.gz and model_save.zip per official MetalProGNet README.'"
+  - "echo 'Inspect model_save.zip for docked-pose pretrained weights before running.'"
+artifacts:
+  - name: "metalprognet_model_save_zip"
+    source_url: "https://github.com/zjujdj/MetalProGNet"
+    sha256: "TBD_PIN_ON_FIRST_COLAB_RUN"

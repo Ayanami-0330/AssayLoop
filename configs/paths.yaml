@@ -11,19 +11,24 @@ directories:
   processed: processed
   private_gt: private_gt
   tool_outputs: tool_outputs
+  tool_outputs_smoke: tool_outputs_smoke
   runs: runs
   reports: reports
 
-# Explicit visibility boundary enforced by AssayLoop config validation and the Stage 4 sandbox.
-# Directories listed under agent_visible are mounted read-only into the agent sandbox.
-# Directories listed under evaluator_only stay strictly inside the evaluator host process.
+# Explicit three-tier visibility boundary enforced by config validation and the Stage 4 sandbox:
+# - agent_visible: mounted read-only into the agent sandbox (public anonymized pools only).
+# - api_served_cache: evaluator-hosted cache queried per cand_id via the Stage 4 tool API;
+#   never bulk-mounted into the sandbox, yet still sanitized before admission.
+# - evaluator_only: strictly confined to the evaluator host process and offline audit pipelines.
 visibility:
   agent_visible:
     - processed
+  api_served_cache:
     - tool_outputs
   evaluator_only:
     - raw
     - private_gt
     - receptors
+    - tool_outputs_smoke
     - runs
     - reports

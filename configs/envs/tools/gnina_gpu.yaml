@@ -1,0 +1,16 @@
+# Isolated Colab GPU environment recipe for GNINA 1.3 (independent search + 3D CNN).
+# Contains installation and binary metadata only; gate thresholds live in pilot_tools.yaml.
+
+env_name: gnina_gpu
+compute_tier: gpu
+python_version: "3.11"
+tools:
+  - gnina_1_3
+install_commands:
+  - "pip install --no-cache-dir rdkit>=2024.3 chembl_structure_pipeline>=1.2 openbabel-wheel spyrmsd"
+  - "curl -L -o /usr/local/bin/gnina https://github.com/gnina/gnina/releases/download/v1.3/gnina"
+  - "chmod +x /usr/local/bin/gnina"
+artifacts:
+  - name: "gnina_1_3_binary"
+    source_url: "https://github.com/gnina/gnina/releases/tag/v1.3"
+    sha256: "TBD_PIN_ON_FIRST_COLAB_RUN"

@@ -232,6 +232,7 @@ __marimo__/
 /raw/
 /processed/
 /tool_outputs/
+/tool_outputs_smoke/
 /receptors/
 /runs/
 /reports/
@@ -247,6 +248,9 @@ private_gt/
 *.cif
 *.mmcif
 *.pdbqt
+*.a3m
+*.npz
+*.jar
 *.pt
 *.pth
 *.ckpt

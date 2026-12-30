@@ -28,6 +28,7 @@ FORBIDDEN_PREFIXES = (
     "reports/",
     "runs/",
     "tool_outputs/",
+    "tool_outputs_smoke/",
 )
 FORBIDDEN_SUFFIXES = (
     ".csv",
@@ -41,6 +42,9 @@ FORBIDDEN_SUFFIXES = (
     ".cif",
     ".mmcif",
     ".pdbqt",
+    ".a3m",
+    ".npz",
+    ".jar",
     ".pt",
     ".pth",
     ".ckpt",

@@ -1,0 +1,15 @@
+# Isolated Colab GPU environment recipe for Uni-Dock (Vina scoring).
+# Contains installation and binary metadata only; gate thresholds live in pilot_tools.yaml.
+
+env_name: unidock_gpu
+compute_tier: gpu
+python_version: "3.11"
+tools:
+  - unidock_vina
+install_commands:
+  - "pip install --no-cache-dir rdkit>=2024.3 chembl_structure_pipeline>=1.2 meeko spyrmsd"
+  - "micromamba install -y -n unidock_env -c conda-forge unidock"
+artifacts:
+  - name: "unidock_binary"
+    source_url: "https://github.com/dptech-corp/Uni-Dock"
+    sha256: "TBD_PIN_ON_FIRST_COLAB_RUN"
