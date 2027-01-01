@@ -170,8 +170,13 @@ def _render_budget_and_cp1(budget: Mapping[str, Any], cp1: Mapping[str, Any]) ->
             lines.append("| Task | Tool | Tier | Isomers | sec/isomer | Est. Hours | Est. CU |")
             lines.append("| :--- | :--- | :--- | ---: | ---: | ---: | ---: |")
             for item in breakdown:
+                tier_label = (
+                    f"{item['compute_tier']} (shared:{item['derived_from_tool']})"
+                    if item.get("derived_from_tool")
+                    else str(item["compute_tier"])
+                )
                 lines.append(
-                    f"| `{item['task_id']}` | `{item['tool_id']}` | `{item['compute_tier']}` | "
+                    f"| `{item['task_id']}` | `{item['tool_id']}` | `{tier_label}` | "
                     f"{item['n_isomers']} | {fmt_float(item['sec_per_isomer'], 2)} | "
                     f"{fmt_float(item['estimated_hours'], 2)} | "
                     f"{fmt_float(item['estimated_cu'], 2)} |"

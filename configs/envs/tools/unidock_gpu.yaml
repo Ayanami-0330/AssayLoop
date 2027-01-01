@@ -7,8 +7,12 @@ python_version: "3.11"
 tools:
   - unidock_vina
 install_commands:
-  - "pip install --no-cache-dir rdkit>=2024.3 chembl_structure_pipeline>=1.2 meeko spyrmsd"
-  - "micromamba install -y -n unidock_env -c conda-forge unidock"
+  - >-
+    micromamba create -y -p /opt/envs/unidock_gpu -c conda-forge
+    python=3.11 unidock=1.2.0=cuda129_h426df62_1 pyyaml
+  - >-
+    /opt/envs/unidock_gpu/bin/pip install --no-cache-dir
+    rdkit>=2024.3 chembl_structure_pipeline>=1.2 meeko spyrmsd
 artifacts:
   - name: "unidock_binary"
     source_url: "https://github.com/dptech-corp/Uni-Dock"

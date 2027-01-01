@@ -21,6 +21,7 @@ from assayloop.tools.gates import (
     evaluate_checkpoint1,
     evaluate_failure_rate_gate,
     evaluate_reproducibility_gate,
+    evaluate_reproducibility_summary,
     evaluate_runtime_gate,
     select_redundant_pruning,
 )
@@ -88,9 +89,7 @@ def _compute_stereo_tables(
 
 
 def _repro_mode(spec: Mapping[str, Any]) -> str:
-    if bool(spec["is_cofolding"]):
-        return "cofolding"
-    return "gpu_docking" if spec["compute_tier"] == "gpu" else "cpu"
+    return str(spec["repro_mode"])
 
 
 def _repro_record_path(out_dir: Path, task_id: str, tool_id: str) -> Path:
@@ -192,7 +191,7 @@ def _run_cpu_smoke_tools(
         )
         sanitization[tid], repro[tid] = {}, {}
         for tool_id, spec in sorted(filtered_specs.items()):
-            if tid not in spec["tasks"] or spec["compute_tier"] != "cpu":
+            if tid not in spec["tasks"] or spec["compute_tier"] not in {"cpu", "cpu_high_mem"}:
                 continue
             if not pruning_manifest["by_task"][tid][tool_id]["eligible_for_gpu_smoke"]:
                 continue
@@ -364,6 +363,15 @@ def _evaluate_single_bundle(
         return None
     gates_cfg, san_cfg = tools_cfg["gates"], tools_cfg["sanitizer"]
     loaded = read_tool_output_bundle(bundle_dir, verify_sha256=True)
+    if repro_entry is not None and (aggregate_only or spec["compute_tier"] != "gpu"):
+        repro_entry = evaluate_reproducibility_summary(
+            repro_entry,
+            mode=_repro_mode(spec),
+            repro_cfg=gates_cfg["reproducibility"],
+            require_primary_score=bool(
+                loaded.manifest.get("require_primary_score", bool(spec["is_ranking_tool"]))
+            ),
+        )
     san_res = audit_tool_output_bundle(
         bundle_dir, expected_inchikeys=expected_keys, forbidden_tokens=forbidden,
         manifest_exempt_keys=san_cfg["manifest_exempt_keys"], private_gt_dir=paths.private_gt,
@@ -376,7 +384,10 @@ def _evaluate_single_bundle(
         1, sum(max(1, r.n_isomers_enumerated) for r in loaded.rows)
     )
     rt_res = evaluate_runtime_gate(
-        sec_iso, is_cofolding=bool(spec["is_cofolding"]), runtime_cfg=gates_cfg["runtime"]
+        sec_iso,
+        is_cofolding=bool(spec["is_cofolding"]),
+        runtime_cfg=gates_cfg["runtime"],
+        compute_tier=str(spec["compute_tier"]),
     )
     repro_ok = bool(repro_entry.get("passed", False)) if repro_entry else False
     return {
@@ -482,6 +493,8 @@ def _record_single_bundle_result(
     san_map[tool_id], timing_map[tool_id] = res["san"], res["sec_per_iso"]
     if res["repro"] is not None:
         repro_map[tool_id] = res["repro"]
+    if not res["passed"]:
+        return
     if bool(spec["is_ranking_tool"]):
         rho_scores[tool_id] = {
             r.inchikey_27: float(r.primary_score)
@@ -492,8 +505,7 @@ def _record_single_bundle_result(
             "tool_id": tool_id, "training_regime": spec["training_regime"],
             "failure_rate": res["fail_rate"], "runtime_sec_per_isomer": res["sec_per_iso"],
         }
-    if res["passed"]:
-        passed_tools.append({"tool_id": tool_id, **spec})
+    passed_tools.append({"tool_id": tool_id, **spec})
 
 
 def _evaluate_task_bundles(
@@ -551,12 +563,6 @@ def _load_cpu_state(out_dir: Path) -> tuple[dict[str, Any], dict[str, Any], dict
     return pruning, stereo, repro
 
 
-def _all_nested_passed(mapping: Mapping[str, Mapping[str, Mapping[str, Any]]]) -> bool:
-    return bool(any(mapping.values())) and all(
-        entry["passed"] for task_map in mapping.values() for entry in task_map.values()
-    )
-
-
 def _locked_receptor_map(receptors_root: Path) -> dict[str, str | None]:
     locked: dict[str, str | None] = {}
     for tid in ("t1_mmp8", "t2_fxa"):
@@ -577,6 +583,33 @@ def _resolve_isomer_counts(
     }
 
 
+def _all_admitted_entries_passed(
+    admitted_ids: Mapping[str, Sequence[str]],
+    task_out: Mapping[str, Mapping[str, Any]],
+    field_name: str,
+) -> bool:
+    if not any(admitted_ids.values()):
+        return False
+    for tid, tool_ids in admitted_ids.items():
+        field_map = task_out[tid][field_name]
+        for tool_id in tool_ids:
+            entry = field_map.get(tool_id)
+            if not entry or not bool(entry.get("passed", False)):
+                return False
+    return True
+
+
+def _collect_shared_trunk_sources(
+    tools_cfg: Mapping[str, Any],
+) -> dict[str, dict[str, str]]:
+    by_task: dict[str, dict[str, str]] = {}
+    for tool_id, spec in tools_cfg["tools"].items():
+        mapping = spec.get("shared_trunk_source_by_task") or {}
+        for tid, src_tool in mapping.items():
+            by_task.setdefault(str(tid), {})[str(tool_id)] = str(src_tool)
+    return by_task
+
+
 def _assemble_budget_and_cp1(
     *,
     paths: Any,
@@ -588,7 +621,7 @@ def _assemble_budget_and_cp1(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     ref_gpu_tier = str(tools_cfg["budget_and_checkpoint1"]["reference_gpu_tier"])
     tiers = {
-        k: (ref_gpu_tier if v["compute_tier"] == "gpu" else "cpu")
+        k: (ref_gpu_tier if v["compute_tier"] == "gpu" else str(v["compute_tier"]))
         for k, v in tools_cfg["tools"].items()
     }
     admitted_ids = {
@@ -600,14 +633,17 @@ def _assemble_budget_and_cp1(
         tool_compute_tiers=tiers,
         budget_cfg=tools_cfg["budget_and_checkpoint1"],
         admitted_tool_ids_by_task=admitted_ids,
+        shared_trunk_sources_by_task=_collect_shared_trunk_sources(tools_cfg),
     )
-    san = {tid: res["sanitization"] for tid, res in task_out.items()}
-    repro = {tid: res["reproducibility"] for tid, res in task_out.items()}
     cp1 = evaluate_checkpoint1(
         locked_receptors=_locked_receptor_map(paths.receptors),
         admitted_tools_by_task={tid: res["admitted"] for tid, res in task_out.items()},
-        smoke_sanitization_passed=_all_nested_passed(san),
-        smoke_reproducibility_passed=_all_nested_passed(repro),
+        smoke_sanitization_passed=_all_admitted_entries_passed(
+            admitted_ids, task_out, "sanitization"
+        ),
+        smoke_reproducibility_passed=_all_admitted_entries_passed(
+            admitted_ids, task_out, "reproducibility"
+        ),
         budget_summary=budget,
         budget_cfg=tools_cfg["budget_and_checkpoint1"],
     )

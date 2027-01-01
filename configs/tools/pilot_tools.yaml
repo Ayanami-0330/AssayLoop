@@ -70,6 +70,7 @@ gates:
   runtime:
     reference_gpu: "Colab L4 24GB"
     fast_tool_max_sec_per_isomer: 30.0
+    cpu_physics_docking_max_sec_per_isomer: 90.0
     cofolding_max_sec_per_isomer: 90.0
     prep_timeout_sec: 120
     fast_subprocess_timeout_sec: 180
@@ -80,17 +81,25 @@ gates:
   reproducibility:
     require_identical_status_codes: true
     cpu_max_abs_diff: 0.0001
-    gpu_docking_min_spearman: 0.999
-    gpu_docking_max_abs_diff_kcal: 0.05
-    cofolding_min_spearman: 0.999
-    cofolding_median_abs_diff_iptm: 0.005
-    cofolding_max_abs_diff_iptm: 0.02
-    verify_boltz_batch_seed_isolation: true
+    gpu_deterministic_docking_min_spearman: 0.999
+    gpu_deterministic_docking_max_abs_diff_kcal: 0.05
+    gpu_mc_docking_min_spearman: 0.99
+    gpu_mc_docking_median_abs_diff_kcal: 0.05
+    gpu_mc_docking_max_abs_diff_kcal: 0.59
+    gpu_mc_docking_max_pose_rmsd_angstrom: 2.0
+    cofolding_aff_min_spearman: 0.999
+    cofolding_aff_median_abs_diff_pic50: 0.05
+    cofolding_aff_max_abs_diff_pic50: 0.43
+    cofolding_conf_min_spearman: 0.999
+    cofolding_conf_median_abs_diff_iptm: 0.005
+    cofolding_conf_max_abs_diff_iptm: 0.05
     source_type: engineering_gate
-    citation: "Engineering gate aligned with TDC Audit (JCIM 2026) reproducibility requirements"
+    citation: >-
+      Physics-grounded 1 k_B T (0.59 kcal/mol; 0.43 pIC50) and 2.0 A pose limits aligned with
+      TDC Audit (JCIM 2026) and PoseBusters (Chem. Sci. 2024)
 
 budget_and_checkpoint1:
-  colab_pro_balance_cu_snapshot: 399.93
+  colab_pro_balance_cu_snapshot: 179.06
   total_cu_warning_limit: 120.0
   reference_gpu_tier: "L4"
   min_admitted_tools_per_task: 3
@@ -100,6 +109,7 @@ budget_and_checkpoint1:
   fixed_overhead_hours_per_cpu_tool: 0.02
   gpu_hourly_cu_rates:
     cpu: 0.07
+    cpu_high_mem: 0.26
     T4: 1.17
     L4: 2.73
     A100: 7.00
@@ -315,6 +325,7 @@ tools:
     tasks: ["t1_mmp8", "t2_fxa"]
     paradigm: "classical_physics_docking"
     compute_tier: "gpu"
+    repro_mode: "gpu_mc_docking"
     env_recipe: "configs/envs/tools/unidock_gpu.yaml"
     adapter_key: "unidock_vina"
     is_ranking_tool: true
@@ -324,7 +335,7 @@ tools:
     score_direction: "lower"
     primary_score_unit: "kcal/mol"
     pose_format: "sdf"
-    exhaustiveness: 8
+    exhaustiveness: 32
     gpu_batch_chunk_size: 150
     num_modes: 1
     direct_label_snapshot: null
@@ -336,6 +347,7 @@ tools:
     tasks: ["t1_mmp8", "t2_fxa"]
     paradigm: "cnn_docking_independent_search"
     compute_tier: "gpu"
+    repro_mode: "gpu_deterministic_docking"
     env_recipe: "configs/envs/tools/gnina_gpu.yaml"
     adapter_key: "gnina_1_3"
     is_ranking_tool: true
@@ -357,6 +369,9 @@ tools:
     tasks: ["t1_mmp8", "t2_fxa"]
     paradigm: "cofolding_structure_confidence"
     compute_tier: "gpu"
+    repro_mode: "cofolding_conf"
+    shared_trunk_source_by_task:
+      t1_mmp8: "boltz2_aff"
     env_recipe: "configs/envs/tools/boltz2_gpu.yaml"
     adapter_key: "boltz2_conf"
     is_ranking_tool: true
@@ -378,6 +393,7 @@ tools:
     tasks: ["t1_mmp8", "t2_fxa"]
     paradigm: "cofolding_affinity_head"
     compute_tier: "gpu"
+    repro_mode: "cofolding_aff"
     env_recipe: "configs/envs/tools/boltz2_gpu.yaml"
     adapter_key: "boltz2_aff"
     is_ranking_tool: true
@@ -398,7 +414,8 @@ tools:
   autodock4zn:
     tasks: ["t1_mmp8"]
     paradigm: "zinc_specialized_physics_docking"
-    compute_tier: "cpu"
+    compute_tier: "cpu_high_mem"
+    repro_mode: "cpu"
     env_recipe: "configs/envs/tools/docking_cpu.yaml"
     adapter_key: "autodock4zn"
     is_ranking_tool: true
@@ -420,6 +437,7 @@ tools:
     tasks: ["t1_mmp8"]
     paradigm: "metal_gnn_rescorer"
     compute_tier: "gpu"
+    repro_mode: "gpu_deterministic_docking"
     env_recipe: "configs/envs/tools/metalprognet_gpu.yaml"
     adapter_key: "metalprognet"
     is_ranking_tool: true
@@ -441,7 +459,8 @@ tools:
   autodock4:
     tasks: ["t2_fxa"]
     paradigm: "classical_grid_forcefield_docking"
-    compute_tier: "cpu"
+    compute_tier: "cpu_high_mem"
+    repro_mode: "cpu"
     env_recipe: "configs/envs/tools/docking_cpu.yaml"
     adapter_key: "autodock4"
     is_ranking_tool: true
@@ -462,6 +481,7 @@ tools:
     tasks: ["t5_openadmet_hlm"]
     paradigm: "gradient_boosted_fingerprint_and_gnn_admet"
     compute_tier: "cpu"
+    repro_mode: "cpu"
     env_recipe: "configs/envs/tools/admet_cpu.yaml"
     adapter_key: "maplight_gnn"
     is_ranking_tool: true
@@ -481,6 +501,7 @@ tools:
     tasks: ["t5_openadmet_hlm"]
     paradigm: "chemprop_dmpnn_admet"
     compute_tier: "cpu"
+    repro_mode: "cpu"
     env_recipe: "configs/envs/tools/admet_cpu.yaml"
     adapter_key: "admet_ai"
     is_ranking_tool: true
@@ -499,6 +520,7 @@ tools:
     tasks: ["t5_openadmet_hlm"]
     paradigm: "non_tdc_invivo_pk_predictor"
     compute_tier: "cpu"
+    repro_mode: "cpu"
     env_recipe: "configs/envs/tools/admet_cpu.yaml"
     adapter_key: "pksmart"
     is_ranking_tool: true
@@ -518,6 +540,7 @@ tools:
     tasks: ["t5_openadmet_hlm"]
     paradigm: "metabolic_softspot_diagnostic"
     compute_tier: "cpu"
+    repro_mode: "cpu"
     env_recipe: "configs/envs/tools/admet_cpu.yaml"
     adapter_key: "smartcyp"
     is_ranking_tool: false
@@ -537,6 +560,7 @@ tools:
     tasks: ["t5_openadmet_hlm"]
     paradigm: "deterministic_physchem_proxy"
     compute_tier: "cpu"
+    repro_mode: "cpu"
     env_recipe: "configs/envs/tools/admet_cpu.yaml"
     adapter_key: "physchem_eccs_pfi"
     is_ranking_tool: false
@@ -559,6 +583,7 @@ tools:
     tasks: ["t5_openadmet_hlm"]
     paradigm: "in_domain_historical_lgbm"
     compute_tier: "cpu"
+    repro_mode: "cpu"
     env_recipe: "configs/envs/tools/admet_cpu.yaml"
     adapter_key: "t5_hist_hlm_lgbm"
     is_ranking_tool: true

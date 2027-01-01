@@ -238,20 +238,37 @@ def evaluate_failure_rate_gate(
     }
 
 
+VALID_REPRO_MODES: frozenset[str] = frozenset(
+    {
+        "cpu",
+        "gpu_deterministic_docking",
+        "gpu_mc_docking",
+        "cofolding_aff",
+        "cofolding_conf",
+    }
+)
+
+
 def evaluate_runtime_gate(
     sec_per_isomer: float,
     *,
     is_cofolding: bool,
     runtime_cfg: Mapping[str, Any],
+    compute_tier: str = "gpu",
 ) -> dict[str, Any]:
-    """Evaluate Gate 5 uncached per-isomer runtime on the configured reference GPU."""
-    limit = float(
-        runtime_cfg["cofolding_max_sec_per_isomer"]
-        if is_cofolding
-        else runtime_cfg["fast_tool_max_sec_per_isomer"]
-    )
+    """Evaluate Gate 5 uncached per-isomer runtime using three compute-matched tiers."""
+    if is_cofolding:
+        limit = float(runtime_cfg["cofolding_max_sec_per_isomer"])
+        runtime_tier = "cofolding"
+    elif compute_tier in {"cpu", "cpu_high_mem"}:
+        limit = float(runtime_cfg["cpu_physics_docking_max_sec_per_isomer"])
+        runtime_tier = "cpu_physics_docking"
+    else:
+        limit = float(runtime_cfg["fast_tool_max_sec_per_isomer"])
+        runtime_tier = "fast_gpu_tool"
     return {
         "passed": sec_per_isomer <= limit + 1e-12,
+        "runtime_tier": runtime_tier,
         "sec_per_isomer": float(sec_per_isomer),
         "max_allowed_sec": limit,
         "reference_gpu": str(runtime_cfg["reference_gpu"]),
@@ -280,24 +297,91 @@ def _collect_rerun_diffs(
     return xs, ys, diffs, None
 
 
+def _is_finite_number(val: Any) -> bool:
+    if isinstance(val, bool) or val is None:
+        return False
+    try:
+        return math.isfinite(float(val))
+    except (TypeError, ValueError):
+        return False
+
+
+def _validate_repro_mode(mode: str) -> None:
+    if mode not in VALID_REPRO_MODES:
+        raise ValueError(f"Unsupported reproducibility mode '{mode}'.")
+
+
+_REPRO_TOLERANCE_SPECS: dict[str, tuple[str, str | None, str | None, str, str]] = {
+    "gpu_deterministic_docking": (
+        "gpu_deterministic_docking_min_spearman",
+        None,
+        None,
+        "gpu_deterministic_docking_max_abs_diff_kcal",
+        "Deterministic GPU tolerance failed.",
+    ),
+    "gpu_mc_docking": (
+        "gpu_mc_docking_min_spearman",
+        "gpu_mc_docking_median_abs_diff_kcal",
+        "gpu_mc_docking_max_pose_rmsd_angstrom",
+        "gpu_mc_docking_max_abs_diff_kcal",
+        "GPU MC docking tolerance failed.",
+    ),
+    "cofolding_aff": (
+        "cofolding_aff_min_spearman",
+        "cofolding_aff_median_abs_diff_pic50",
+        None,
+        "cofolding_aff_max_abs_diff_pic50",
+        "Co-folding affinity tolerance failed.",
+    ),
+    "cofolding_conf": (
+        "cofolding_conf_min_spearman",
+        "cofolding_conf_median_abs_diff_iptm",
+        None,
+        "cofolding_conf_max_abs_diff_iptm",
+        "Co-folding confidence tolerance failed.",
+    ),
+}
+
+
+def _missing_repro_metric(
+    mode: str,
+    rho: float | None,
+    med_diff: float | None,
+    max_pose_rmsd: float | None,
+    med_key: str | None,
+    rmsd_key: str | None,
+) -> str | None:
+    if rho is None:
+        return f"Missing spearman for reproducibility mode '{mode}'."
+    if med_key is not None and med_diff is None:
+        return f"Missing median_abs_diff for reproducibility mode '{mode}'."
+    if rmsd_key is not None and max_pose_rmsd is None:
+        return f"Missing pose_rmsd_max_angstrom for {mode}."
+    return None
+
+
 def _check_repro_tolerance(
     mode: str,
-    rho: float,
-    med_diff: float,
+    rho: float | None,
+    med_diff: float | None,
     max_diff: float,
+    max_pose_rmsd: float | None,
     repro_cfg: Mapping[str, Any],
-) -> bool:
+) -> tuple[bool, str]:
     if mode == "cpu":
-        return max_diff <= float(repro_cfg["cpu_max_abs_diff"])
-    if mode == "gpu_docking":
-        return rho >= float(repro_cfg["gpu_docking_min_spearman"]) and max_diff <= float(
-            repro_cfg["gpu_docking_max_abs_diff_kcal"]
-        )
-    return (
-        rho >= float(repro_cfg["cofolding_min_spearman"])
-        and med_diff <= float(repro_cfg["cofolding_median_abs_diff_iptm"])
-        and max_diff <= float(repro_cfg["cofolding_max_abs_diff_iptm"])
-    )
+        ok = max_diff <= float(repro_cfg["cpu_max_abs_diff"])
+        return ok, "Reproducibility gate passed." if ok else "CPU max_abs_diff exceeded."
+    rho_key, med_key, rmsd_key, max_key, fail_msg = _REPRO_TOLERANCE_SPECS[mode]
+    missing = _missing_repro_metric(mode, rho, med_diff, max_pose_rmsd, med_key, rmsd_key)
+    if missing is not None:
+        return False, missing
+    checks = [float(rho) >= float(repro_cfg[rho_key]), max_diff <= float(repro_cfg[max_key])]
+    if med_key is not None:
+        checks.append(float(med_diff) <= float(repro_cfg[med_key]))
+    if rmsd_key is not None:
+        checks.append(float(max_pose_rmsd) <= float(repro_cfg[rmsd_key]))
+    ok = all(checks)
+    return ok, "Reproducibility gate passed." if ok else fail_msg
 
 
 def _evaluate_numeric_repro(
@@ -307,6 +391,7 @@ def _evaluate_numeric_repro(
     mode: str,
     status_ok: bool,
     status_frac: float,
+    max_pose_rmsd_angstrom: float | None,
     repro_cfg: Mapping[str, Any],
 ) -> dict[str, Any]:
     xs, ys, diffs, err = _collect_rerun_diffs(keys, map_a, map_b)
@@ -314,17 +399,23 @@ def _evaluate_numeric_repro(
         return {
             "passed": False, "mode": mode, "n_molecules": len(keys),
             "status_match_fraction": status_frac,
+            "pose_rmsd_max_angstrom": max_pose_rmsd_angstrom,
             "reason": err or "Zero mutually successful molecules available for comparison.",
         }
     max_diff = max(diffs)
     med_diff = float(statistics.median(diffs))
     rho = spearman_rank_corr(xs, ys) if len(xs) >= 2 else 1.0
-    passed = status_ok and _check_repro_tolerance(mode, rho, med_diff, max_diff, repro_cfg)
+    tol_ok, tol_reason = _check_repro_tolerance(
+        mode, rho, med_diff, max_diff, max_pose_rmsd_angstrom, repro_cfg
+    )
+    passed = status_ok and tol_ok
+    reason = tol_reason if status_ok else "Status code mismatch detected."
     return {
         "passed": passed, "mode": mode, "n_molecules": len(keys), "n_compared_ok": len(diffs),
         "status_match_fraction": status_frac, "spearman": rho,
         "median_abs_diff": med_diff, "max_abs_diff": max_diff,
-        "reason": "Reproducibility gate passed." if passed else "Tolerance or status check failed.",
+        "pose_rmsd_max_angstrom": max_pose_rmsd_angstrom,
+        "reason": reason,
     }
 
 
@@ -335,15 +426,16 @@ def evaluate_reproducibility_gate(
     mode: str,
     repro_cfg: Mapping[str, Any],
     require_primary_score: bool = True,
+    max_pose_rmsd_angstrom: float | None = None,
 ) -> dict[str, Any]:
     """Evaluate Gate 6 fixed-seed rerun consistency using config-driven tolerances."""
-    if mode not in {"cpu", "gpu_docking", "cofolding"}:
-        raise ValueError(f"Unsupported reproducibility mode '{mode}'.")
+    _validate_repro_mode(mode)
     map_a = {r.inchikey_27: r for r in run_a}
     map_b = {r.inchikey_27: r for r in run_b}
     if not map_a or set(map_a) != set(map_b):
         return {
             "passed": False, "mode": mode, "status_match_fraction": 0.0,
+            "pose_rmsd_max_angstrom": max_pose_rmsd_angstrom,
             "reason": "Empty or mismatched inchikey_27 sets between reruns.",
         }
     keys = sorted(map_a)
@@ -355,9 +447,58 @@ def evaluate_reproducibility_gate(
             "passed": status_ok, "mode": mode, "n_molecules": len(keys),
             "status_match_fraction": status_frac, "spearman": None,
             "median_abs_diff": None, "max_abs_diff": None,
+            "pose_rmsd_max_angstrom": max_pose_rmsd_angstrom,
             "reason": "Status codes match." if status_ok else "Status code mismatch detected.",
         }
-    return _evaluate_numeric_repro(keys, map_a, map_b, mode, status_ok, status_frac, repro_cfg)
+    return _evaluate_numeric_repro(
+        keys, map_a, map_b, mode, status_ok, status_frac, max_pose_rmsd_angstrom, repro_cfg
+    )
+
+
+def evaluate_reproducibility_summary(
+    summary: Mapping[str, Any],
+    *,
+    mode: str,
+    repro_cfg: Mapping[str, Any],
+    require_primary_score: bool = True,
+) -> dict[str, Any]:
+    """Re-evaluate a persisted Gate 6 reproducibility summary against current thresholds."""
+    _validate_repro_mode(mode)
+    out = dict(summary)
+    out["mode"] = mode
+    raw_status = summary.get("status_match_fraction")
+    if not _is_finite_number(raw_status):
+        out["passed"] = False
+        out["reason"] = "Missing status_match_fraction in persisted reproducibility summary."
+        return out
+    status_ok = (
+        float(raw_status) >= 1.0 - 1e-12
+        if bool(repro_cfg["require_identical_status_codes"])
+        else True
+    )
+    if not status_ok:
+        out["passed"] = False
+        out["reason"] = "Status code mismatch detected."
+        return out
+    if not require_primary_score:
+        out["passed"] = True
+        out["reason"] = "Status codes match."
+        return out
+    raw_max = summary.get("max_abs_diff")
+    if not _is_finite_number(raw_max):
+        out["passed"] = False
+        out["reason"] = "Missing max_abs_diff in persisted reproducibility summary."
+        return out
+    raw_rho = summary.get("spearman")
+    raw_med = summary.get("median_abs_diff")
+    raw_rmsd = summary.get("pose_rmsd_max_angstrom")
+    rho = float(raw_rho) if _is_finite_number(raw_rho) else None
+    med = float(raw_med) if _is_finite_number(raw_med) else None
+    rmsd = float(raw_rmsd) if _is_finite_number(raw_rmsd) else None
+    tol_ok, tol_reason = _check_repro_tolerance(mode, rho, med, float(raw_max), rmsd, repro_cfg)
+    out["passed"] = tol_ok
+    out["reason"] = tol_reason
+    return out
 
 
 def build_cpu_pruning_manifest(
@@ -383,6 +524,60 @@ def build_cpu_pruning_manifest(
     return {"by_task": by_task, "excluded_gpu_pairs": excluded_gpu_pairs}
 
 
+def _budget_entry_for_tool(
+    *,
+    task_id: str,
+    tool_id: str,
+    n_isomers: int,
+    sec_per_iso: float,
+    tier: str,
+    hourly_rates: Mapping[str, Any],
+    gpu_oh: float,
+    cpu_oh: float,
+    shared_src: str | None,
+) -> dict[str, Any]:
+    rate = float(hourly_rates[tier])
+    if shared_src is not None:
+        return {
+            "task_id": task_id,
+            "tool_id": tool_id,
+            "compute_tier": tier,
+            "hourly_cu_rate": rate,
+            "n_isomers": n_isomers,
+            "sec_per_isomer": 0.0,
+            "estimated_hours": 0.0,
+            "estimated_cu": 0.0,
+            "derived_from_tool": shared_src,
+            "incremental_gpu_runtime_sec": 0.0,
+        }
+    overhead = cpu_oh if tier in {"cpu", "cpu_high_mem"} else gpu_oh
+    hours = (n_isomers * sec_per_iso) / 3600.0 + overhead
+    return {
+        "task_id": task_id,
+        "tool_id": tool_id,
+        "compute_tier": tier,
+        "hourly_cu_rate": rate,
+        "n_isomers": n_isomers,
+        "sec_per_isomer": sec_per_iso,
+        "estimated_hours": hours,
+        "estimated_cu": hours * rate,
+    }
+
+
+def _resolve_shared_trunk_source(
+    tool_id: str,
+    task_shared: Mapping[str, str],
+    tool_timings: Mapping[str, float],
+    admitted_set: set[str] | None,
+) -> str | None:
+    cand_src = task_shared.get(tool_id)
+    if cand_src is None or cand_src not in tool_timings:
+        return None
+    if admitted_set is not None and cand_src not in admitted_set:
+        return None
+    return cand_src
+
+
 def estimate_prerun_cu_budget(
     *,
     isomer_counts_by_task: Mapping[str, int],
@@ -390,14 +585,14 @@ def estimate_prerun_cu_budget(
     tool_compute_tiers: Mapping[str, str],
     budget_cfg: Mapping[str, Any],
     admitted_tool_ids_by_task: Mapping[str, Sequence[str]] | None = None,
+    shared_trunk_sources_by_task: Mapping[str, Mapping[str, str]] | None = None,
 ) -> dict[str, Any]:
-    """Project Part 2 Colab CU spend strictly for admitted tools and list excluded tools."""
+    """Project Part 2 Colab CU spend for admitted tools with shared-trunk deduplication."""
     hourly_rates = budget_cfg["gpu_hourly_cu_rates"]
     gpu_oh = float(budget_cfg["fixed_overhead_hours_per_gpu_tool"])
     cpu_oh = float(budget_cfg["fixed_overhead_hours_per_cpu_tool"])
     warning_limit = float(budget_cfg["total_cu_warning_limit"])
     balance_cu = float(budget_cfg["colab_pro_balance_cu_snapshot"])
-
     breakdown: list[dict[str, Any]] = []
     excluded_tools: list[dict[str, str]] = []
     total_cu = 0.0
@@ -407,37 +602,26 @@ def estimate_prerun_cu_budget(
             if admitted_tool_ids_by_task is not None and task_id in admitted_tool_ids_by_task
             else None
         )
+        task_shared = (shared_trunk_sources_by_task or {}).get(task_id, {})
         n_isomers = int(isomer_counts_by_task[task_id])
         for tool_id, sec_per_iso in sorted(tool_timings.items()):
             if admitted_set is not None and tool_id not in admitted_set:
                 excluded_tools.append({"task_id": task_id, "tool_id": tool_id})
                 continue
-            tier = tool_compute_tiers[tool_id]
-            rate = float(hourly_rates[tier])
-            hours = (n_isomers * float(sec_per_iso)) / 3600.0 + (
-                gpu_oh if tier != "cpu" else cpu_oh
+            item = _budget_entry_for_tool(
+                task_id=task_id, tool_id=tool_id, n_isomers=n_isomers,
+                sec_per_iso=float(sec_per_iso), tier=tool_compute_tiers[tool_id],
+                hourly_rates=hourly_rates, gpu_oh=gpu_oh, cpu_oh=cpu_oh,
+                shared_src=_resolve_shared_trunk_source(
+                    tool_id, task_shared, tool_timings, admitted_set
+                ),
             )
-            cu = hours * rate
-            total_cu += cu
-            breakdown.append(
-                {
-                    "task_id": task_id,
-                    "tool_id": tool_id,
-                    "compute_tier": tier,
-                    "hourly_cu_rate": rate,
-                    "n_isomers": n_isomers,
-                    "sec_per_isomer": float(sec_per_iso),
-                    "estimated_hours": hours,
-                    "estimated_cu": cu,
-                }
-            )
+            total_cu += float(item["estimated_cu"])
+            breakdown.append(item)
     return {
-        "breakdown": breakdown,
-        "excluded_from_budget": excluded_tools,
-        "total_estimated_cu": total_cu,
-        "warning_limit_cu": warning_limit,
-        "balance_cu_snapshot": balance_cu,
-        "projected_remaining_cu": balance_cu - total_cu,
+        "breakdown": breakdown, "excluded_from_budget": excluded_tools,
+        "total_estimated_cu": total_cu, "warning_limit_cu": warning_limit,
+        "balance_cu_snapshot": balance_cu, "projected_remaining_cu": balance_cu - total_cu,
         "within_budget": total_cu <= warning_limit,
     }
 

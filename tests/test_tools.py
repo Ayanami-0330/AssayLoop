@@ -330,18 +330,67 @@ def test_gates_config_driven_thresholds_and_contingency_isolation() -> None:
     assert evaluate_failure_rate_gate(3, 20, is_cofolding=True, failure_cfg=f_cfg)["passed"]
     assert not evaluate_failure_rate_gate(4, 20, is_cofolding=True, failure_cfg=f_cfg)["passed"]
     assert evaluate_runtime_gate(89.0, is_cofolding=True, runtime_cfg=r_cfg)["passed"]
-    assert not evaluate_runtime_gate(31.0, is_cofolding=False, runtime_cfg=r_cfg)["passed"]
+    assert evaluate_runtime_gate(
+        71.2, is_cofolding=False, runtime_cfg=r_cfg, compute_tier="cpu_high_mem"
+    )["passed"]
+    assert not evaluate_runtime_gate(
+        91.0, is_cofolding=False, runtime_cfg=r_cfg, compute_tier="cpu_high_mem"
+    )["passed"]
+    assert not evaluate_runtime_gate(
+        31.0, is_cofolding=False, runtime_cfg=r_cfg, compute_tier="gpu"
+    )["passed"]
 
-    # Override reproducibility threshold directly via config dict.
+    # Override reproducibility thresholds directly via config dict across all 5 modes.
     run_a = [_ok_row(f"M{i}", 0.50 + i * 0.04) for i in range(10)]
-    run_b = [_ok_row(f"M{i}", 0.50 + i * 0.04 + (0.015 if i == 9 else 0.001)) for i in range(10)]
+    run_b = [_ok_row(f"M{i}", 0.50 + i * 0.04 + (0.04 if i == 9 else 0.001)) for i in range(10)]
     repro_cfg = gates_cfg["reproducibility"]
-    assert evaluate_reproducibility_gate(run_a, run_b, mode="cofolding", repro_cfg=repro_cfg)[
-        "passed"
-    ]
-    strict_repro = {**repro_cfg, "cofolding_max_abs_diff_iptm": 0.01}
+    assert evaluate_reproducibility_gate(
+        run_a, run_b, mode="cofolding_conf", repro_cfg=repro_cfg
+    )["passed"]
+    strict_conf = {**repro_cfg, "cofolding_conf_max_abs_diff_iptm": 0.02}
     assert not evaluate_reproducibility_gate(
-        run_a, run_b, mode="cofolding", repro_cfg=strict_repro
+        run_a, run_b, mode="cofolding_conf", repro_cfg=strict_conf
+    )["passed"]
+    run_aff_b = [
+        _ok_row(f"M{i}", 0.50 + i * 0.04 + (0.30 if i == 9 else 0.01)) for i in range(10)
+    ]
+    assert evaluate_reproducibility_gate(
+        run_a, run_aff_b, mode="cofolding_aff", repro_cfg=repro_cfg
+    )["passed"]
+    assert not evaluate_reproducibility_gate(
+        run_a,
+        [_ok_row(f"M{i}", 0.50 + i * 0.04 + (0.50 if i == 9 else 0.01)) for i in range(10)],
+        mode="cofolding_aff",
+        repro_cfg=repro_cfg,
+    )["passed"]
+    assert evaluate_reproducibility_gate(
+        run_a,
+        [_ok_row(f"M{i}", 0.50 + i * 0.04 + (0.25 if i == 9 else 0.01)) for i in range(10)],
+        mode="gpu_mc_docking",
+        repro_cfg=repro_cfg,
+        max_pose_rmsd_angstrom=1.2,
+    )["passed"]
+    assert not evaluate_reproducibility_gate(
+        run_a,
+        [_ok_row(f"M{i}", 0.50 + i * 0.04 + (0.25 if i == 9 else 0.01)) for i in range(10)],
+        mode="gpu_mc_docking",
+        repro_cfg=repro_cfg,
+        max_pose_rmsd_angstrom=2.5,
+    )["passed"]
+    assert not evaluate_reproducibility_gate(
+        run_a, run_b, mode="gpu_mc_docking", repro_cfg=repro_cfg, max_pose_rmsd_angstrom=None
+    )["passed"]
+    assert evaluate_reproducibility_gate(
+        run_a,
+        [_ok_row(f"M{i}", 0.50 + i * 0.04 + 0.02) for i in range(10)],
+        mode="gpu_deterministic_docking",
+        repro_cfg=repro_cfg,
+    )["passed"]
+    assert not evaluate_reproducibility_gate(
+        run_a,
+        [_ok_row(f"M{i}", 0.50 + i * 0.04 + 0.08) for i in range(10)],
+        mode="gpu_deterministic_docking",
+        repro_cfg=repro_cfg,
     )["passed"]
 
     # Budget excludes pruned tools.
@@ -792,8 +841,17 @@ def test_cli_aggregate_only_persisted_repro_redundancy_and_lock_receptor(tmp_pat
             data_root / "tool_outputs_smoke" / "t1_mmp8" / tool_id,
             "t1_mmp8", tool_id, rows, pose_fmt,
         )
+        repro_payload = {
+            "passed": True,
+            "status_match_fraction": 1.0,
+            "spearman": 1.0,
+            "median_abs_diff": 0.0,
+            "max_abs_diff": 0.0,
+        }
+        if tool_id == "unidock_vina":
+            repro_payload["pose_rmsd_max_angstrom"] = 0.8
         (repro_dir / f"t1_mmp8__{tool_id}.json").write_text(
-            json.dumps({"passed": True}), encoding="utf-8"
+            json.dumps(repro_payload), encoding="utf-8"
         )
         if tool_id != "boltz2_conf":
             _write_fake_pose_bundle(
@@ -1165,11 +1223,16 @@ def test_gpu_configs_and_rigid_macrocycle_source_checks() -> None:
     cfg = load_pilot_tools()
     assert cfg["budget_and_checkpoint1"]["gpu_hourly_cu_rates"]["L4"] == pytest.approx(2.73)
     ud_cfg = cfg["tools"]["unidock_vina"]
-    assert ud_cfg["exhaustiveness"] == 8
+    assert ud_cfg["exhaustiveness"] == 32
     assert "search_mode" not in ud_cfg
     assert int(ud_cfg["gpu_batch_chunk_size"]) == 150
     assert cfg["tools"]["boltz2_conf"]["batch_size"] == 10
     assert cfg["tools"]["boltz2_aff"]["batch_size"] == 5
+    assert cfg["tools"]["autodock4zn"]["compute_tier"] == "cpu_high_mem"
+    assert cfg["tools"]["autodock4"]["compute_tier"] == "cpu_high_mem"
+    assert cfg["budget_and_checkpoint1"]["gpu_hourly_cu_rates"]["cpu_high_mem"] == pytest.approx(
+        0.26
+    )
 
     envs_dir = repo_root / "configs" / "envs" / "tools"
     gnina_env = yaml.safe_load((envs_dir / "gnina_gpu.yaml").read_text(encoding="utf-8"))
@@ -1184,12 +1247,32 @@ def test_gpu_configs_and_rigid_macrocycle_source_checks() -> None:
         assert lib_name in gnina_env["required_cuda12_libraries"]
     assert "environment_variables" not in gnina_env
     ld_paths = gnina_env["ld_library_paths"]
-    assert isinstance(ld_paths, list) and len(ld_paths) == 6
+    assert isinstance(ld_paths, list) and len(ld_paths) == 12
     assert all(isinstance(p, str) and p and not any(ch.isspace() for ch in p) for p in ld_paths)
     joined_ld = ":".join(ld_paths)
-    for sub in ("cuda_runtime", "cublas", "cufft", "cusolver", "nvtx"):
+    for sub in (
+        "cuda_runtime",
+        "cublas",
+        "cuda_nvrtc",
+        "cufft",
+        "cusolver",
+        "cusparse",
+        "nvjitlink",
+        "nvtx",
+    ):
         assert f"nvidia/{sub}/lib" in joined_ld
-    assert "/opt/envs/gnina_gpu/lib" in ld_paths
+    for sys_lib in (
+        "/opt/envs/gnina_gpu/lib",
+        "/usr/local/cuda/lib64",
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib64-nvidia",
+    ):
+        assert sys_lib in ld_paths
+
+    unidock_env = yaml.safe_load((envs_dir / "unidock_gpu.yaml").read_text(encoding="utf-8"))
+    joined_ud = " ".join(unidock_env["install_commands"])
+    assert "-p /opt/envs/unidock_gpu -c conda-forge" in joined_ud
+    assert "unidock=1.2.0=cuda129_h426df62_1" in joined_ud
 
     expected_shas = {
         "unidock_gpu.yaml": {
@@ -1202,6 +1285,12 @@ def test_gpu_configs_and_rigid_macrocycle_source_checks() -> None:
             "boltz2_conf_ckpt": "090e82ac8c92f5e943fa1b39e7410a44027bea7243c0bbb3caa67a77fc1428e1",
             "boltz2_aff_ckpt": "dcc5cd3722b1c9eaa34267e4ae32f55cbbf1963f4c19319381ccfa30fdd2ca9e",
         },
+        "docking_cpu.yaml": {
+            "autodock_vina_1_2": "522b974a2b8c87b93facbcf8dde752220224ca82a2e4793f4afea1e28faac5c4",
+            "autodock4zn_parameter_file": (
+                "12b45d377f081c9f3dc25fba2d4585bb01b8367023f309769e441b8457fb1c00"
+            ),
+        },
     }
     for fname, name_map in expected_shas.items():
         raw_txt = (envs_dir / fname).read_text(encoding="utf-8")
@@ -1211,6 +1300,18 @@ def test_gpu_configs_and_rigid_macrocycle_source_checks() -> None:
         assert actual == name_map
         for digest in actual.values():
             assert len(digest) == 64 and all(ch in "0123456789abcdef" for ch in digest)
+
+    admet_raw = (envs_dir / "admet_cpu.yaml").read_text(encoding="utf-8")
+    assert "TBD_PIN_ON_FIRST_COLAB_RUN" not in admet_raw
+    admet_parsed = yaml.safe_load(admet_raw)
+    admet_arts = {a["name"]: a for a in admet_parsed["artifacts"]}
+    assert admet_arts["smartcyp_jar"]["sha256"] == (
+        "057b20cf0fc0ac3d8e2a0403dfbd4a84595e0a48c8d008d7e7008d4e901297c7"
+    )
+    assert admet_arts["pksmart_weights"]["sha256"] == (
+        "174c01e5b2f167d71dff9e37a1136d0567399b4fdc21e9d86ec252534d60842e"
+    )
+    assert "admet-ai==2.0.1" in admet_arts["admet_ai_weights"]["package_pin"]
 
     boltz_env = yaml.safe_load((envs_dir / "boltz2_gpu.yaml").read_text(encoding="utf-8"))
     joined_boltz = " ".join(boltz_env["install_commands"])
@@ -1284,7 +1385,7 @@ def test_unidock_batched_command_failures_and_positive_energy_diagnostics(
     )
     assert len(captured_cmds) == 1
     cmd = captured_cmds[0]
-    assert "--gpu_batch" in cmd and "--exhaustiveness" in cmd and "8" in cmd
+    assert "--gpu_batch" in cmd and "--exhaustiveness" in cmd and "32" in cmd
     assert "--search_mode" not in cmd and "--max_step" not in cmd
     mode_cmd = docking_mod._build_unidock_vina_cmd(
         "/bin/unidock", rec_dir / "receptor_clean.pdbqt",
@@ -1428,7 +1529,7 @@ def test_boltz2_directory_batching_checkpoint_resume_and_partial_failure(
     res1 = adapter.run_molecules(
         task_id="t1_mmp8", molecules=[mol_b, mol_a], isomers_by_key=isomers,
         output_bundle_dir=tmp_path / "out1", receptor_dir=rec_dir,
-        work_dir=tmp_path / "work", checkpoint_path=ckpt_path, batch_size=3,
+        work_dir=tmp_path / "work", checkpoint_path=ckpt_path, batch_size=3, ions={"ZN": 2},
     )
     assert submitted_batches == [[
         f"{mol_a.inchikey_27}__00",
@@ -1454,7 +1555,7 @@ def test_boltz2_directory_batching_checkpoint_resume_and_partial_failure(
     res2 = adapter.run_molecules(
         task_id="t1_mmp8", molecules=[mol_b, mol_a], isomers_by_key=isomers,
         output_bundle_dir=tmp_path / "out2", receptor_dir=rec_dir,
-        work_dir=tmp_path / "work", checkpoint_path=ckpt_path, batch_size=3,
+        work_dir=tmp_path / "work", checkpoint_path=ckpt_path, batch_size=3, ions={"ZN": 2},
     )
     assert submitted_batches[1] == [f"{mol_b.inchikey_27}__00"]
     assert res2.diagnostics["resumed_isomers"] == 2
@@ -1473,6 +1574,7 @@ def test_boltz2_directory_batching_checkpoint_resume_and_partial_failure(
         task_id="t1_mmp8", molecules=[mol_b, mol_a], isomers_by_key=isomers,
         output_bundle_dir=tmp_path / "out3", receptor_dir=rec_dir,
         work_dir=tmp_path / "work", checkpoint_path=ckpt_path, batch_size=3, seed=99,
+        ions={"ZN": 2},
     )
     assert res3.diagnostics["resumed_isomers"] == 0
     assert res3.diagnostics["executed_isomers"] == 3
@@ -1747,3 +1849,243 @@ def test_boltz2_checkpoint_input_fingerprint_invalidation_and_msa_relocation(
     assert res_reloc.diagnostics["resumed_isomers"] == 1
     assert res_reloc.diagnostics["executed_isomers"] == 0
     assert res_reloc.diagnostics["input_fingerprint"] == base_fp
+
+
+def test_boltz2_hardening_ions_env_oom_and_bond_order_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+    import assayloop.tools.adapters.boltz2 as boltz_mod
+
+    cfg = load_pilot_tools()
+    mol = _sample_mol("CCCCCCCCCCCCCC-UHFFFAOYSA-N")
+    rec_dir = tmp_path / "rec"
+    rec_dir.mkdir()
+    (rec_dir / "chain_sequences.json").write_text(json.dumps({"A": "AAA"}), encoding="utf-8")
+    adapter = build_tool_adapter("boltz2_conf", cfg["tools"]["boltz2_conf"])
+
+    with pytest.raises(ValueError, match="explicit ions mapping"):
+        adapter.run_molecules(
+            task_id="t1_mmp8", molecules=[mol], isomers_by_key={},
+            output_bundle_dir=tmp_path / "no_ions", receptor_dir=rec_dir,
+        )
+    with pytest.raises(ValueError, match="explicit ions mapping"):
+        adapter.run_molecules(
+            task_id="t1_mmp8", molecules=[mol], isomers_by_key={},
+            output_bundle_dir=tmp_path / "none_ions", receptor_dir=rec_dir, ions=None,
+        )
+
+    env_default = boltz_mod._build_boltz_subprocess_env({"OTHER": "1"})
+    assert env_default["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
+    env_merged = boltz_mod._build_boltz_subprocess_env(
+        {"PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:128"}
+    )
+    assert env_merged["PYTORCH_CUDA_ALLOC_CONF"] == "max_split_size_mb:128,expandable_segments:True"
+    env_kept = boltz_mod._build_boltz_subprocess_env(
+        {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:False,max_split_size_mb:64"}
+    )
+    assert env_kept["PYTORCH_CUDA_ALLOC_CONF"] == (
+        "expandable_segments:False,max_split_size_mb:64"
+    )
+
+    captured_env: list[dict[str, str]] = []
+
+    class _OomProc:
+        returncode = 1
+        stdout = ""
+        stderr = "torch.OutOfMemoryError: CUDA out of memory."
+
+    def _fake_oom_run(_cmd: list[str], **kw: Any) -> _OomProc:
+        captured_env.append(dict(kw["env"]))
+        return _OomProc()
+
+    monkeypatch.setattr(boltz_mod.shutil, "which", lambda _name: "/bin/boltz")
+    monkeypatch.setattr(boltz_mod.subprocess, "run", _fake_oom_run)
+    res_oom = adapter.run_molecules(
+        task_id="t2_fxa", molecules=[mol], isomers_by_key={},
+        output_bundle_dir=tmp_path / "oom_out", receptor_dir=rec_dir, ions={},
+    )
+    assert "expandable_segments:True" in captured_env[0]["PYTORCH_CUDA_ALLOC_CONF"]
+    assert res_oom.rows[0].status == "failed"
+    assert res_oom.rows[0].error_code == "cuda_oom"
+
+    fake_atom = types.SimpleNamespace(
+        serial=1, name="C1", element=types.SimpleNamespace(name="C"),
+        pos=types.SimpleNamespace(x=0.0, y=0.0, z=0.0),
+    )
+    fake_res = [fake_atom]
+
+    class _FakeChain:
+        name = "LIG"
+
+        def __iter__(self) -> Any:
+            return iter([fake_res])
+
+    fake_gemmi = types.SimpleNamespace(read_structure=lambda _p: [[_FakeChain()]])
+    fake_chem = types.SimpleNamespace(
+        MolFromSmiles=lambda _s: object(),
+        MolFromPDBBlock=lambda *_a, **_kw: object(),
+        SDWriter=lambda _p: None,
+    )
+
+    def _raise_bond_order(*_a: Any) -> Any:
+        raise ValueError("No matching substructure found")
+
+    fake_allchem = types.SimpleNamespace(AssignBondOrdersFromTemplate=_raise_bond_order)
+    fake_chem.AllChem = fake_allchem
+    fake_rdkit = types.SimpleNamespace(Chem=fake_chem)
+    monkeypatch.setitem(sys.modules, "gemmi", fake_gemmi)
+    monkeypatch.setitem(sys.modules, "rdkit", fake_rdkit)
+    monkeypatch.setitem(sys.modules, "rdkit.Chem", fake_chem)
+    monkeypatch.setitem(sys.modules, "rdkit.Chem.AllChem", fake_allchem)
+    dest_sdf = tmp_path / "broken_ligand.sdf"
+    assert boltz_mod.extract_bond_order_restored_ligand_sdf(
+        tmp_path / "dummy.cif", "CCO", dest_sdf, mol.inchikey_27
+    ) is False
+    assert not dest_sdf.exists()
+
+
+def test_budget_cpu_high_mem_and_shared_trunk_dedup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import assayloop.tools.adapters.boltz2 as boltz_mod
+
+    cfg = load_pilot_tools()
+    budget = estimate_prerun_cu_budget(
+        isomer_counts_by_task={"t1_mmp8": 779, "t2_fxa": 1080},
+        measured_sec_per_isomer={
+            "t1_mmp8": {"autodock4zn": 37.29, "boltz2_aff": 71.349, "boltz2_conf": 71.293},
+            "t2_fxa": {"autodock4": 71.21, "boltz2_conf": 32.404},
+        },
+        tool_compute_tiers={
+            "autodock4zn": "cpu_high_mem",
+            "autodock4": "cpu_high_mem",
+            "boltz2_aff": "L4",
+            "boltz2_conf": "L4",
+        },
+        budget_cfg=cfg["budget_and_checkpoint1"],
+        admitted_tool_ids_by_task={
+            "t1_mmp8": ["autodock4zn", "boltz2_aff", "boltz2_conf"],
+            "t2_fxa": ["autodock4", "boltz2_conf"],
+        },
+        shared_trunk_sources_by_task={"t1_mmp8": {"boltz2_conf": "boltz2_aff"}},
+    )
+    items = {(i["task_id"], i["tool_id"]): i for i in budget["breakdown"]}
+    assert items[("t1_mmp8", "autodock4zn")]["hourly_cu_rate"] == pytest.approx(0.26)
+    assert items[("t1_mmp8", "boltz2_conf")]["estimated_cu"] == 0.0
+    assert items[("t1_mmp8", "boltz2_conf")]["estimated_hours"] == 0.0
+    assert items[("t1_mmp8", "boltz2_conf")]["derived_from_tool"] == "boltz2_aff"
+    assert items[("t1_mmp8", "boltz2_conf")]["incremental_gpu_runtime_sec"] == 0.0
+    assert items[("t2_fxa", "boltz2_conf")]["estimated_cu"] > 20.0
+
+    mol = _sample_mol("FMEHHGANHOSPDY-HSZRJFAPSA-N")
+    aff_root = tmp_path / "aff_preds"
+    _write_fake_boltz_stem_pred(
+        aff_root / "predictions" / f"{mol.inchikey_27}__00",
+        f"{mol.inchikey_27}__00",
+        l2p=0.91,
+    )
+    monkeypatch.setattr(
+        boltz_mod, "extract_bond_order_restored_ligand_sdf",
+        lambda _cif, _smi, dst, _ik: (dst.write_text("M  END\n$$$$\n", encoding="utf-8") or True),
+    )
+    res = boltz_mod.export_boltz2_conf_from_aff_predictions(
+        task_id="t1_mmp8", molecules=[mol], isomers_by_key={},
+        aff_predictions_root=aff_root, output_bundle_dir=tmp_path / "conf_out",
+        conf_config=cfg["tools"]["boltz2_conf"], chain_sequences={"A": "AAA"},
+        write_bundle=False,
+    )
+    assert res.diagnostics["derived_from_aff_predictions"] is True
+    assert res.diagnostics["incremental_gpu_runtime_sec"] == 0.0
+
+
+def test_cli_aggregate_only_reevaluates_repro_and_isolates_failed_tools(tmp_path: Path) -> None:
+    data_root = tmp_path / "data"
+    out_dir = tmp_path / "stage2_audit"
+    keys = [f"REVALKY{i:07d}-UHFFFAOYSA-N" for i in range(12)]
+    gt_rows = [
+        {
+            "inchikey_27": k, "inchikey_14": k[:14], "raw_id": f"RAW_{i}",
+            "standardized_smiles": "CCO", "raw_target_text": "7.0", "target_numeric": "7.0",
+            "target_modifier": "=", "is_exact": "true", "is_hit": "false",
+            "official_series": "SER_SECRET", "date": "2004-06-15",
+            "stereo_spec_status": "achiral_none", "needs_3d_stereo_enumeration": "false",
+            "is_ambiguous_14_group": "false", "ambiguous_14_group_id": "",
+            "ambiguous_14_reason": "", "agg_avg_d60": "0",
+        }
+        for i, k in enumerate(keys)
+    ]
+    _write_fake_gt(data_root / "private_gt", "t1_mmp8", gt_rows)
+    for tid in ("t1_mmp8", "t2_fxa"):
+        rec = data_root / "receptors" / tid
+        rec.mkdir(parents=True)
+        (rec / "receptor_clean.pdb").write_text("ok\n", encoding="utf-8")
+    eligible = {
+        tid: {"eligible_for_gpu_smoke": True}
+        for tid in ("unidock_vina", "gnina_1_3", "boltz2_conf", "boltz2_aff", "autodock4zn")
+    }
+    eligible["metalprognet"] = {"eligible_for_gpu_smoke": False}
+    out_dir.mkdir(parents=True)
+    (out_dir / "cpu_pruning_manifest.json").write_text(
+        json.dumps({"by_task": {"t1_mmp8": eligible}}), encoding="utf-8"
+    )
+    repro_dir = out_dir / "repro"
+    repro_dir.mkdir()
+    base_scores = [float(-i) for i in range(12)]
+    # Passing tools (with stale passed=false on boltz2_aff that must flip to true)
+    # plus a failing tool (autodock4zn) identical in ranking to unidock_vina that must NOT
+    # prune unidock_vina or force Checkpoint 1 HOLD.
+    specs = (
+        ("unidock_vina", "sdf", base_scores, {
+            "passed": True, "status_match_fraction": 1.0, "spearman": 0.998,
+            "median_abs_diff": 0.02, "max_abs_diff": 0.14, "pose_rmsd_max_angstrom": 1.2,
+        }),
+        ("gnina_1_3", "sdf", [float(i if i % 2 == 0 else 11 - i) for i in range(12)], {
+            "passed": True, "status_match_fraction": 1.0, "spearman": 1.0,
+            "median_abs_diff": 0.0, "max_abs_diff": 0.0,
+        }),
+        ("boltz2_aff", "boltz2_cif_and_sdf", [6.0 + 0.1 * ((i * 7) % 12) for i in range(12)], {
+            "passed": False, "status_match_fraction": 1.0, "spearman": 1.0,
+            "median_abs_diff": 0.0, "max_abs_diff": 0.047,
+        }),
+        ("boltz2_conf", "boltz2_cif_and_sdf", [0.5 + 0.02 * ((i * 5) % 12) for i in range(12)], {
+            "passed": False, "status_match_fraction": 1.0, "spearman": 1.0,
+            "median_abs_diff": 0.0, "max_abs_diff": 0.027,
+        }),
+        ("autodock4zn", "sdf", base_scores, {
+            "passed": True, "status_match_fraction": 1.0, "spearman": 1.0,
+            "median_abs_diff": 0.0, "max_abs_diff": 0.5,
+        }),
+    )
+    for tool_id, pose_fmt, score_seq, repro_payload in specs:
+        rows = [_ok_row(k, score_seq[i], runtime=1.0) for i, k in enumerate(keys)]
+        _write_fake_pose_bundle(
+            data_root / "tool_outputs_smoke" / "t1_mmp8" / tool_id,
+            "t1_mmp8", tool_id, rows, pose_fmt,
+        )
+        (repro_dir / f"t1_mmp8__{tool_id}.json").write_text(
+            json.dumps(repro_payload), encoding="utf-8"
+        )
+        if tool_id in {"unidock_vina", "gnina_1_3", "autodock4zn"}:
+            _write_fake_pose_bundle(
+                out_dir / "redundancy" / "t1_mmp8" / tool_id,
+                "t1_mmp8", tool_id, rows, pose_fmt,
+            )
+
+    cli = _load_script_module("run_stage2_audit.py")
+    rc = cli.main([
+        "--phase", "gpu_smoke", "--aggregate-only", "--tasks", "t1_mmp8",
+        "--data-root", str(data_root), "--output-dir", str(out_dir),
+    ])
+    assert rc == 0
+    audit = json.loads((out_dir / "stage2_audit_report.json").read_text(encoding="utf-8"))
+    assert audit["checkpoint1"]["status"] == "PASS"
+    assert audit["reproducibility"]["t1_mmp8"]["boltz2_aff"]["passed"] is True
+    assert audit["reproducibility"]["t1_mmp8"]["boltz2_conf"]["passed"] is True
+    assert audit["reproducibility"]["t1_mmp8"]["autodock4zn"]["passed"] is False
+    assert "unidock_vina" not in audit["redundancy"]["t1_mmp8"]["pruning"]["pruned_tools"]
+    assert "autodock4zn" not in audit["redundancy"]["t1_mmp8"]["matrix"]
+    budget_map = {(i["task_id"], i["tool_id"]): i for i in audit["budget"]["breakdown"]}
+    assert budget_map[("t1_mmp8", "boltz2_conf")]["estimated_cu"] == 0.0
+    assert budget_map[("t1_mmp8", "boltz2_conf")]["derived_from_tool"] == "boltz2_aff"

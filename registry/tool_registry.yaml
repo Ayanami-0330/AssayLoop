@@ -1,11 +1,27 @@
-# Paper-grade Tool Registry (populated during Stage 2: Tool Audit & Pre-Run)
+# Paper-grade Tool Registry (Stage 2 Checkpoint 1 formal closeout)
 # Follows AstaBench (ICLR 2026), TDC Audit (JCIM 2026), MAGI Table S1, and
 # two_week_technical_framework.md Section 2.3-2.4.
 #
-# Every candidate tool—whether admitted or excluded—is recorded here with
-# reproducible version pinning, checksums, leakage audit, and uncached runtime.
+# Records all 17 candidate tool-task evaluations across T1, T2, and T5 with
+# reproducible version pins, SHA-256 checksums, three-tier leakage audits,
+# uncached runtimes, Gate 6 rerun metrics, and explicit admission verdicts.
 
 registry_version: 1
+
+checkpoint1_snapshot:
+  status: PASS
+  timestamp_utc: "2027-01-01T04:31:50Z"
+  locked_receptors:
+    t1_mmp8: "1ZP5"
+    t2_fxa: "2XBW"
+  excluded_receptors:
+    t1_mmp8: ["1BZS", "1I76", "2OY4", "3TT4", "4QKZ"]
+    t2_fxa: ["3KL6", "1LPG", "1LPK", "1LPZ", "1LQD", "2BMG", "2BOH", "2BQ6", "2BQ7", "2BQW", "4A7I", "1EZQ", "1F0R", "1F0S", "1KSN", "1NFU", "1NFW", "1NFX", "1NFY", "4BTT", "4BTU", "4BTI", "9I24"]
+  projected_total_cu: 115.32
+  warning_limit_cu: 120.0
+  colab_pro_balance_cu: 179.06
+  active_colab_sessions: 0
+  stage1_files_verified: "30/30 (28/28 manifest SHA-256 identical)"
 
 schema_notes:
   required_fields:
@@ -21,8 +37,10 @@ schema_notes:
     - leakage_audit_14char_inchikey
     - pocket_template_similarity_logged
     - uncached_sec_per_mol
+    - uncached_sec_per_isomer
     - failure_rate
-    - status                 # candidate | admitted | excluded
+    - repro_summary
+    - status                 # admitted | excluded
     - decision_notes
 
 layer1_free_analysis:
@@ -37,6 +55,114 @@ layer1_free_analysis:
     - posebusters
 
 layer2_tools:
+  # --- Task T1 (MMP-8, 430 unique molecules / 779 isomers, receptor 1ZP5) ---
+  - tool_id: unidock_vina
+    tasks: ["t1_mmp8"]
+    paradigm: classical_physics_docking
+    version: "Uni-Dock v1.2.0 (conda-forge cuda129_h426df62_1; exhaustiveness=32; max_step=0)"
+    source_citation: "Zhang & Hou (2024); Yu et al. (JCTC 2023)"
+    training_data_cutoff: "not_applicable_physics"
+    artifact_or_weight_sha256: "ec1e0fbf1f20a213489fabebdba3eba3b10a3dca6c7b35ef30454f262b7c4cbe"
+    unit_test_passed: true
+    leakage_audit_27char_inchikey: "0/430 (physics scoring; zero label training)"
+    leakage_audit_14char_inchikey: "0/430 (physics scoring; zero label training)"
+    pocket_template_similarity_logged: "2D part1 min=0.229 p50=0.458 p90=0.661 max=1.000; 3D SuCOS-pocket deferred to full pre-run"
+    uncached_sec_per_mol: 8.171
+    uncached_sec_per_isomer: 4.539
+    failure_rate: 0.0
+    repro_summary: "gpu_mc_docking PASS (n=20, status_match=1.0, rho=0.9985, med_diff=0.029, max_diff=0.142 kcal/mol, max_rmsd=1.201 A)"
+    status: admitted
+    decision_notes: >-
+      Locked exhaustiveness=32 with Meeko rigid_macrocycles=True and max_step=0 after ex=8 vs
+      ex=32 ablation eliminated a 9.483 A pose flip and lifted Spearman from 0.8602 to 0.9985
+      at +1.22 s/isomer. Zero positive energies in 20/20 smoke molecules.
+
+  - tool_id: gnina_1_3
+    tasks: ["t1_mmp8"]
+    paradigm: cnn_docking_independent_search
+    version: "gnina v1.3 (master:97fa6bc+; Built Oct 3 2024; exhaustiveness=8)"
+    source_citation: "McNutt et al. (J. Cheminform. 2025); Wang & Kireev (JCIM 2026)"
+    training_data_cutoff: "CrossDocked2020 v1.3 / PDBbind 2020"
+    artifact_or_weight_sha256: "c7e40b0258ff55941b0a0716d28ec9661b2917d809a04bcbab20c20a13b4beb9"
+    unit_test_passed: true
+    leakage_audit_27char_inchikey: "0/430 (CrossDocked2020 v1.3 / PDBbind 2020 snapshot)"
+    leakage_audit_14char_inchikey: "0/430 (CrossDocked2020 v1.3 / PDBbind 2020 snapshot)"
+    pocket_template_similarity_logged: "2D part1 min=0.229 p50=0.458 p90=0.661 max=1.000; 3D SuCOS-pocket deferred to full pre-run"
+    uncached_sec_per_mol: 29.724
+    uncached_sec_per_isomer: 16.513
+    failure_rate: 0.0
+    repro_summary: "gpu_deterministic_docking PASS (n=20, status_match=1.0, rho=1.0, med_diff=0.0, max_diff=0.0, max_rmsd=0.0 A)"
+    status: admitted
+    decision_notes: >-
+      Independent search and 3D CNN scoring running on Colab L4 GPU with all 12 CUDA 12 library
+      paths pinned in gnina_gpu.yaml (3.87x speedup vs CPU, exact score parity).
+
+  - tool_id: boltz2_conf
+    tasks: ["t1_mmp8"]
+    paradigm: cofolding_structure_confidence
+    version: "boltz==2.2.1 (torch==2.15.0+cu132; cuequivariance-*-cu13==0.14.1; 1 seed x 1 sample)"
+    source_citation: "Passaro et al. (2025); Runs N' Poses (NSMB 2026, Fig. 6e-f)"
+    training_data_cutoff: "2023-06-01 (PDB + MD; frozen trunk before affinity head)"
+    artifact_or_weight_sha256: "090e82ac8c92f5e943fa1b39e7410a44027bea7243c0bbb3caa67a77fc1428e1"
+    unit_test_passed: true
+    leakage_audit_27char_inchikey: "0/430 (structure-only head; zero direct affinity labels)"
+    leakage_audit_14char_inchikey: "0/430 (structure-only head; zero direct affinity labels)"
+    pocket_template_similarity_logged: "2D part1 min=0.229 p50=0.458 p90=0.661 max=1.000; 3D SuCOS-pocket deferred to full pre-run"
+    uncached_sec_per_mol: 0.0
+    uncached_sec_per_isomer: 0.0
+    failure_rate: 0.0
+    repro_summary: "cofolding_conf PASS (n=20, status_match=1.0, rho=1.0, med_diff=0.0, max_diff=0.0270 ipTM, max_rmsd=1.998 A)"
+    status: admitted
+    decision_notes: >-
+      Zero-recompute export derived from completed T1 boltz2_aff predictions
+      (incremental_gpu_runtime_sec=0.0; offline MSA msa_A.csv SHA bcad296e...bd3f5; retained
+      ions ZN:2, CA:2). Cross-host 0.0270 ipTM drift occurred on one molecule in slice 0:3 due
+      to upstream unsorted list(data.glob('*')) batch ordering; same-VM runs matched to 0.0.
+
+  - tool_id: boltz2_aff
+    tasks: ["t1_mmp8"]
+    paradigm: cofolding_affinity_head
+    version: "boltz==2.2.1 (torch==2.15.0+cu132; cuequivariance-*-cu13==0.14.1; batch_size=5)"
+    source_citation: "Passaro et al. (2025); conservative worst-case ChEMBL v34 + BindingDB audit"
+    training_data_cutoff: "ChEMBL v34 / BindingDB (exact 750K filter undisclosed)"
+    artifact_or_weight_sha256: "dcc5cd3722b1c9eaa34267e4ae32f55cbbf1963f4c19319381ccfa30fdd2ca9e"
+    unit_test_passed: true
+    leakage_audit_27char_inchikey: "2/430 (0.465%; MSWCSYXARJOPRA-LJQANCHMSA-N, ROSNVSQTEGHUKU-UHFFFAOYSA-N; retain_with_sensitivity)"
+    leakage_audit_14char_inchikey: "0/430 (ambiguous 14-char collisions)"
+    pocket_template_similarity_logged: "2D part1 min=0.229 p50=0.458 p90=0.661 max=1.000; 3D SuCOS-pocket deferred to full pre-run"
+    uncached_sec_per_mol: 128.327
+    uncached_sec_per_isomer: 71.293
+    failure_rate: 0.0
+    repro_summary: "cofolding_aff PASS (n=20, status_match=1.0, rho=1.0, med_diff=0.0, max_diff=0.0468 pIC50)"
+    status: admitted
+    decision_notes: >-
+      Primary score 6.0 - affinity_pred_value (affinity_probability_binary retained as auxiliary
+      column). Passed <= 90.0 s/isomer runtime gate and atomic resume check (resumed_isomers=5,
+      executed_isomers=4 on prefix 0:7). Mandatory Stage 3 Top-40 overlap sensitivity required
+      for the 2 overlapping molecules. Cross-host drift confined to slice 0:3 (BVBCYSCDPCQTJR
+      0.0468 winner-isomer flip, CXHYALYRYDTWBV 0.0163); same-VM 16/16 matched to 0.0.
+
+  - tool_id: autodock4zn
+    tasks: ["t1_mmp8"]
+    paradigm: zinc_specialized_physics_docking
+    version: "AutoDock Vina f458505-mod (conda-forge vina=1.2.7 CLI; AD4Zn.dat; exhaustiveness=8)"
+    source_citation: "Santos-Martins et al. (JCIM 2014); Eberhardt et al. (JCIM 2021)"
+    training_data_cutoff: "not_applicable_physics"
+    artifact_or_weight_sha256: "vina=522b974a2b8c87b93facbcf8dde752220224ca82a2e4793f4afea1e28faac5c4; AD4Zn.dat=12b45d377f081c9f3dc25fba2d4585bb01b8367023f309769e441b8457fb1c00"
+    unit_test_passed: true
+    leakage_audit_27char_inchikey: "0/430 (physics scoring; zero label training)"
+    leakage_audit_14char_inchikey: "0/430 (physics scoring; zero label training)"
+    pocket_template_similarity_logged: "2D part1 min=0.229 p50=0.458 p90=0.661 max=1.000; 3D SuCOS-pocket deferred to full pre-run"
+    uncached_sec_per_mol: 67.123
+    uncached_sec_per_isomer: 37.290
+    failure_rate: 0.0
+    repro_summary: "cpu PASS (backend=cli, n=20, status_match=1.0, rho=1.0, med_diff=0.0, max_diff=0.0, max_rmsd=0.0 A; Pass B 34.217 s/iso)"
+    status: admitted
+    decision_notes: >-
+      Retained on cpu_high_mem tier (0.26 CU/hr) under the 90.0 s/isomer CPU physics docking gate.
+      Enforced official Vina 1.2 CLI backend with AD4Zn pseudo-atoms (TZ). Bit-exact score and
+      pose reproducibility confirmed across full Pass A vs Pass B reruns.
+
   - tool_id: metalprognet
     tasks: ["t1_mmp8"]
     paradigm: metal_gnn_rescorer
@@ -47,12 +173,239 @@ layer2_tools:
     unit_test_passed: false
     leakage_audit_27char_inchikey: "0/430 (t1_mmp8_pdbbind_v2020_metal_3079 conservative snapshot)"
     leakage_audit_14char_inchikey: "0/430 (t1_mmp8_pdbbind_v2020_metal_3079 conservative snapshot)"
-    pocket_template_similarity_logged: "2D part1 p50=0.458 p90=0.661 max=1.000"
+    pocket_template_similarity_logged: "2D part1 min=0.229 p50=0.458 p90=0.661 max=1.000"
     uncached_sec_per_mol: null
+    uncached_sec_per_isomer: null
     failure_rate: null
+    repro_summary: "not_executed_excluded_unavailable_weights"
     status: excluded
     exclusion_reason: excluded_unavailable_weights
     decision_notes: >-
       Official predict_mt_chembl.py restricts dock_engine to glide or plants; Vina checkpoints in
       predict_mt.py reference private /apdcephfs author paths; public Google Drive model_save.zip
       archive link failed download via gdown. Excluded prior to Phase 2B L4 GPU allocation.
+
+  # --- Task T2 (FXa, 1,015 unique molecules / 1,080 isomers, receptor 2XBW) ---
+  - tool_id: unidock_vina
+    tasks: ["t2_fxa"]
+    paradigm: classical_physics_docking
+    version: "Uni-Dock v1.2.0 (conda-forge cuda129_h426df62_1; exhaustiveness=32; max_step=0)"
+    source_citation: "Zhang & Hou (2024); Yu et al. (JCTC 2023)"
+    training_data_cutoff: "not_applicable_physics"
+    artifact_or_weight_sha256: "ec1e0fbf1f20a213489fabebdba3eba3b10a3dca6c7b35ef30454f262b7c4cbe"
+    unit_test_passed: true
+    leakage_audit_27char_inchikey: "0/1015 (physics scoring; zero label training)"
+    leakage_audit_14char_inchikey: "0/1015 (physics scoring; zero label training)"
+    pocket_template_similarity_logged: "2D part1 min=0.200 p50=0.560 p90=0.725 max=1.000; 3D SuCOS-pocket deferred to full pre-run"
+    uncached_sec_per_mol: 10.817
+    uncached_sec_per_isomer: 8.321
+    failure_rate: 0.0
+    repro_summary: "gpu_mc_docking PASS (n=20, status_match=1.0, rho=0.9940, med_diff=0.016, max_diff=0.243 kcal/mol, max_rmsd=1.134 A)"
+    status: admitted
+    decision_notes: >-
+      Locked exhaustiveness=32 with Meeko rigid_macrocycles=True and max_step=0 after ex=8 vs
+      ex=32 ablation reduced max pose RMSD from 8.218 A to 1.134 A at +1.74 s/isomer. Scheduled
+      first in full pre-run to feed Gate 1 sub100 redundancy check with T2 autodock4 chunk 1.
+
+  - tool_id: gnina_1_3
+    tasks: ["t2_fxa"]
+    paradigm: cnn_docking_independent_search
+    version: "gnina v1.3 (master:97fa6bc+; Built Oct 3 2024; exhaustiveness=8)"
+    source_citation: "McNutt et al. (J. Cheminform. 2025); Wang & Kireev (JCIM 2026)"
+    training_data_cutoff: "CrossDocked2020 v1.3 / PDBbind 2020"
+    artifact_or_weight_sha256: "c7e40b0258ff55941b0a0716d28ec9661b2917d809a04bcbab20c20a13b4beb9"
+    unit_test_passed: true
+    leakage_audit_27char_inchikey: "6/1015 (0.591%; retain_with_sensitivity; Tier 2 3D overlap=6)"
+    leakage_audit_14char_inchikey: "0/1015 (ambiguous 14-char collisions)"
+    pocket_template_similarity_logged: "2D part1 min=0.200 p50=0.560 p90=0.725 max=1.000; 3D SuCOS-pocket deferred to full pre-run"
+    uncached_sec_per_mol: 29.287
+    uncached_sec_per_isomer: 22.528
+    failure_rate: 0.0
+    repro_summary: "gpu_deterministic_docking PASS (n=20, status_match=1.0, rho=1.0, med_diff=0.0, max_diff=0.0, max_rmsd=0.0 A)"
+    status: admitted
+    decision_notes: >-
+      Independent search and 3D CNN scoring on Colab L4 GPU with 12 CUDA 12 library paths.
+      Mandatory Stage 3 Top-40 overlap sensitivity required for the 6 overlapping molecules
+      (BDLMBQRBNPDCSS, MCLVKEPZVPUETD, NVKDOURNRJCKJE, OFJRNBWSFXEHSA, PLXOQMHGHDZMSX,
+      XIOBNAKYNXSFFO).
+
+  - tool_id: boltz2_conf
+    tasks: ["t2_fxa"]
+    paradigm: cofolding_structure_confidence
+    version: "boltz==2.2.1 (torch==2.15.0+cu132; cuequivariance-*-cu13==0.14.1; batch_size=10)"
+    source_citation: "Passaro et al. (2025); Runs N' Poses (NSMB 2026, Fig. 6e-f)"
+    training_data_cutoff: "2023-06-01 (PDB + MD; frozen trunk before affinity head)"
+    artifact_or_weight_sha256: "090e82ac8c92f5e943fa1b39e7410a44027bea7243c0bbb3caa67a77fc1428e1"
+    unit_test_passed: true
+    leakage_audit_27char_inchikey: "0/1015 (structure-only head; Tier 2 3D overlap=6)"
+    leakage_audit_14char_inchikey: "0/1015 (structure-only head)"
+    pocket_template_similarity_logged: "2D part1 min=0.200 p50=0.560 p90=0.725 max=1.000; 3D SuCOS-pocket deferred to full pre-run"
+    uncached_sec_per_mol: 42.058
+    uncached_sec_per_isomer: 32.352
+    failure_rate: 0.0
+    repro_summary: "cofolding_conf PASS (n=20, status_match=1.0, rho=1.0, med_diff=0.0, max_diff=0.0, max_rmsd=0.0 A)"
+    status: admitted
+    decision_notes: >-
+      Standalone structure-confidence head using paired offline heterodimer MSAs (msa_A.csv SHA
+      b48cc8dd...b062, msa_L.csv SHA c314dfa1...96f47), retained ion CA:1, and max() chain
+      aggregation. Max-ligand probe (49 heavy atoms) confirmed expandable_segments:True cuts
+      peak VRAM from 16,240 MiB to 12,340 MiB (-3,900 MiB) at identical 74.1s latency.
+
+  - tool_id: boltz2_aff
+    tasks: ["t2_fxa"]
+    paradigm: cofolding_affinity_head
+    version: "boltz==2.2.1 (affinity head audited at Stage 2A)"
+    source_citation: "Passaro et al. (2025); conservative worst-case ChEMBL v34 + BindingDB audit"
+    training_data_cutoff: "ChEMBL v34 / BindingDB (exact 750K filter undisclosed)"
+    artifact_or_weight_sha256: "dcc5cd3722b1c9eaa34267e4ae32f55cbbf1963f4c19319381ccfa30fdd2ca9e"
+    unit_test_passed: true
+    leakage_audit_27char_inchikey: "74/1015 (7.291%; exclude_gt_5pct; Tier 2 3D overlap=6)"
+    leakage_audit_14char_inchikey: "0/1015 (ambiguous 14-char collisions; 1 distinct stereoisomer pair)"
+    pocket_template_similarity_logged: "2D part1 min=0.200 p50=0.560 p90=0.725 max=1.000"
+    uncached_sec_per_mol: null
+    uncached_sec_per_isomer: null
+    failure_rate: null
+    repro_summary: "not_executed_excluded_direct_overlap"
+    status: excluded
+    exclusion_reason: exclude_gt_5pct
+    decision_notes: >-
+      Direct label overlap against the conservative ChEMBL v34 / BindingDB snapshot reached
+      74/1,015 (7.291%), exceeding the 5.0% Gate 4 exclusion limit. Automatically pruned prior
+      to GPU smoke testing.
+
+  - tool_id: autodock4
+    tasks: ["t2_fxa"]
+    paradigm: classical_grid_forcefield_docking
+    version: "AutoDock Vina f458505-mod (conda-forge vina=1.2.7 CLI; AD4 maps; exhaustiveness=8)"
+    source_citation: "Morris et al. (J. Comput. Chem. 2009); Eberhardt et al. (JCIM 2021); Zhang & Hou (2024)"
+    training_data_cutoff: "not_applicable_physics"
+    artifact_or_weight_sha256: "vina=522b974a2b8c87b93facbcf8dde752220224ca82a2e4793f4afea1e28faac5c4"
+    unit_test_passed: true
+    leakage_audit_27char_inchikey: "0/1015 (physics scoring; zero label training)"
+    leakage_audit_14char_inchikey: "0/1015 (physics scoring; zero label training)"
+    pocket_template_similarity_logged: "2D part1 min=0.200 p50=0.560 p90=0.725 max=1.000; 3D SuCOS-pocket deferred to full pre-run"
+    uncached_sec_per_mol: 92.574
+    uncached_sec_per_isomer: 71.210
+    failure_rate: 0.0
+    repro_summary: "cpu PASS (backend=cli, n=20, status_match=1.0, rho=1.0, med_diff=0.0, max_diff=0.0, max_rmsd=0.0 A; Pass B 64.279 s/iso)"
+    status: admitted
+    decision_notes: >-
+      Retained on cpu_high_mem tier (0.26 CU/hr) under the 90.0 s/isomer CPU physics docking gate.
+      Full-pool chunk 1 (stratified sub100) serves directly as the zero-duplicate Gate 1
+      redundancy check against T2 unidock_vina (ex=32) before running remaining chunks.
+
+  # --- Task T5 (OpenADMET-ExpansionRx HLM CLint, 1,010 unique molecules, full pool verified) ---
+  - tool_id: admet_ai
+    tasks: ["t5_openadmet_hlm"]
+    paradigm: chemprop_dmpnn_admet
+    version: "admet-ai==2.0.1 (chemprop==2.3.1; cuik-molmaker-pin==2026.9.2)"
+    source_citation: "Swanson et al. (Bioinformatics 2024); OpenADMET-ExpansionRx (2026) Section 4.4"
+    training_data_cutoff: "TDC ADMET snapshot (multi-task)"
+    artifact_or_weight_sha256: "package_pin:admet-ai==2.0.1,chemprop==2.3.1"
+    unit_test_passed: true
+    leakage_audit_27char_inchikey: "0/1010 (TDC Clearance_Microsome_AZ snapshot)"
+    leakage_audit_14char_inchikey: "0/1010 (TDC Clearance_Microsome_AZ snapshot)"
+    pocket_template_similarity_logged: "not_applicable_non_structure_task"
+    uncached_sec_per_mol: 0.059
+    uncached_sec_per_isomer: 0.059
+    failure_rate: 0.0
+    repro_summary: "cpu PASS (n=1010, status_match=1.0, rho=1.0, med_diff=0.0, max_diff=0.0)"
+    status: admitted
+    decision_notes: "Full 1,010/1,010 validated in Stage 2A; ready for tool_outputs/ migration."
+
+  - tool_id: maplight_gnn
+    tasks: ["t5_openadmet_hlm"]
+    paradigm: gradient_boosted_fingerprint_and_gnn_admet
+    version: "catboost==1.2.10, molfeat==0.11.0, dgl==2.1.0, dgllife==0.3.2, torch==2.2.1+cpu"
+    source_citation: "TDC Audit (JCIM 2026)"
+    training_data_cutoff: "TDC Clearance_Microsome_AZ"
+    artifact_or_weight_sha256: "package_pin:catboost==1.2.10,molfeat==0.11.0,dgl==2.1.0,dgllife==0.3.2"
+    unit_test_passed: true
+    leakage_audit_27char_inchikey: "0/1010 (TDC Clearance_Microsome_AZ snapshot)"
+    leakage_audit_14char_inchikey: "0/1010 (TDC Clearance_Microsome_AZ snapshot)"
+    pocket_template_similarity_logged: "not_applicable_non_structure_task"
+    uncached_sec_per_mol: 0.049
+    uncached_sec_per_isomer: 0.049
+    failure_rate: 0.0
+    repro_summary: "cpu PASS (n=1010, status_match=1.0, rho=1.0, med_diff=0.0, max_diff=0.0)"
+    status: admitted
+    decision_notes: >-
+      Full 1,010/1,010 validated in Stage 2A. Positive Spearman vs admet_ai is +0.637
+      (below +0.85 redundancy limit); retained as distinct paradigm.
+
+  - tool_id: pksmart
+    tasks: ["t5_openadmet_hlm"]
+    paradigm: non_tdc_invivo_pk_predictor
+    version: "PKSmart local implementation (sklearn==1.1.1, mordred==1.2.0, rdkit==2024.3.5)"
+    source_citation: "PKSmart (J. Cheminform. 2025)"
+    training_data_cutoff: "Human in vivo CL (1,283 compounds; distinct from HLM CLint)"
+    artifact_or_weight_sha256: "174c01e5b2f167d71dff9e37a1136d0567399b4fdc21e9d86ec252534d60842e"
+    unit_test_passed: true
+    leakage_audit_27char_inchikey: "0/1010 (distinct endpoint; pksmart_invivo_cl_1283)"
+    leakage_audit_14char_inchikey: "0/1010 (distinct endpoint; pksmart_invivo_cl_1283)"
+    pocket_template_similarity_logged: "not_applicable_non_structure_task"
+    uncached_sec_per_mol: 0.642
+    uncached_sec_per_isomer: 0.642
+    failure_rate: 0.0
+    repro_summary: "cpu PASS (n=1010, status_match=1.0, rho=1.0, med_diff=8.88e-16, max_diff=1.60e-14)"
+    status: admitted
+    decision_notes: >-
+      Full 1,010/1,010 validated in Stage 2A and 4-drug sanity-checked (Warfarin, Caffeine,
+      Midazolam, Propranolol). Negative correlations vs HLM models (-0.301 to -0.368) retained as
+      informative physiological disagreement.
+
+  - tool_id: smartcyp
+    tasks: ["t5_openadmet_hlm"]
+    paradigm: metabolic_softspot_diagnostic
+    version: "SMARTCyp JAR (default-jre-headless)"
+    source_citation: "Rydberg et al. (ACS Med. Chem. Lett. 2010)"
+    training_data_cutoff: "DFT activation energy lookup tables"
+    artifact_or_weight_sha256: "057b20cf0fc0ac3d8e2a0403dfbd4a84595e0a48c8d008d7e7008d4e901297c7"
+    unit_test_passed: true
+    leakage_audit_27char_inchikey: "0/1010 (DFT lookup tables; zero HLM training)"
+    leakage_audit_14char_inchikey: "0/1010 (DFT lookup tables; zero HLM training)"
+    pocket_template_similarity_logged: "not_applicable_diagnostic_only"
+    uncached_sec_per_mol: 0.583
+    uncached_sec_per_isomer: 0.583
+    failure_rate: 0.0
+    repro_summary: "cpu PASS (n=1010, status_match=1.0, details_exact_match=true)"
+    status: admitted
+    decision_notes: "Diagnostic-only metabolic soft-spot reporter; full 1,010/1,010 validated."
+
+  - tool_id: physchem_eccs_pfi
+    tasks: ["t5_openadmet_hlm"]
+    paradigm: deterministic_physchem_proxy
+    version: "rdkit==2026.9.2, dimorphite-dl==2.1.0"
+    source_citation: "Varma et al. (2015); Handa & Bender (2025); Tess et al. (2023)"
+    training_data_cutoff: "not_applicable_deterministic_proxy"
+    artifact_or_weight_sha256: "deterministic_rules_in_source"
+    unit_test_passed: true
+    leakage_audit_27char_inchikey: "0/1010 (deterministic zero-label proxy)"
+    leakage_audit_14char_inchikey: "0/1010 (deterministic zero-label proxy)"
+    pocket_template_similarity_logged: "not_applicable_diagnostic_only"
+    uncached_sec_per_mol: 0.016
+    uncached_sec_per_isomer: 0.016
+    failure_rate: 0.0
+    repro_summary: "cpu PASS (n=1010, status_match=1.0)"
+    status: admitted
+    decision_notes: "Diagnostic-only ECCS/PFI proxy; full 1,010/1,010 validated."
+
+  - tool_id: t5_hist_hlm_lgbm
+    tasks: ["t5_openadmet_hlm"]
+    paradigm: in_domain_historical_lgbm
+    version: "lightgbm==4.7.0, scikit-learn==1.9.1 (5-fold Murcko scaffold CV, log1p target)"
+    source_citation: "OpenADMET-ExpansionRx (2026) Sections 3.3 and 4.4"
+    training_data_cutoff: "dev_train_3759.csv only (isolated under private_gt)"
+    artifact_or_weight_sha256: "fold0=e7c525aafc8bc8f30dca97536d70d9f0fcee1f524472f5595e3b3db1d545ed4c; fold1=f3bf864a2beb58941d52cd54c9cf4227113d6e5a34b1603305601dece7ecb1ac; fold2=1bf386c8ad0a233662774f0cf6d79281357b29e27f7a4693d1d1cac9c8c60294; fold3=30161121adb7f30aee8aa8194cb217669d9462b6d3a5ea3eed27d95843de83a6; fold4=2748d820a77bb5c40f141af84a4f2a086aeaff7cee465130774fec336181e106"
+    unit_test_passed: true
+    leakage_audit_27char_inchikey: "0/1010 vs dev_train_3759.csv"
+    leakage_audit_14char_inchikey: "0/1010 vs dev_train_3759.csv"
+    pocket_template_similarity_logged: "not_applicable_non_structure_task"
+    uncached_sec_per_mol: 0.005
+    uncached_sec_per_isomer: 0.005
+    failure_rate: 0.0
+    repro_summary: "cpu PASS (n=1010, status_match=1.0, rho=1.0, med_diff=0.0, max_diff=0.0)"
+    status: admitted
+    decision_notes: >-
+      Optional R2 contingency model trained strictly on private dev_train_3759.csv
+      (cv_rmse_log1p=0.9766). Cannot prune zero-shot public tools. Full 1,010/1,010 validated.

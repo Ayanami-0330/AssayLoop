@@ -13,7 +13,8 @@ install_commands:
     openbabel-wheel spyrmsd
   - >-
     pip install --no-cache-dir nvidia-cuda-runtime-cu12 nvidia-cublas-cu12
-    nvidia-cufft-cu12 nvidia-cusolver-cu12 nvidia-nvtx-cu12==12.6.77
+    nvidia-cuda-nvrtc-cu12 nvidia-cufft-cu12 nvidia-cusolver-cu12
+    nvidia-cusparse-cu12 nvidia-nvjitlink-cu12 nvidia-nvtx-cu12==12.6.77
   - "curl -fL -o /usr/local/bin/gnina https://github.com/gnina/gnina/releases/download/v1.3/gnina"
   - "chmod +x /usr/local/bin/gnina"
 required_cuda12_libraries:
@@ -26,10 +27,16 @@ required_cuda12_libraries:
 ld_library_paths:
   - "/opt/envs/gnina_gpu/lib/python3.11/site-packages/nvidia/cuda_runtime/lib"
   - "/opt/envs/gnina_gpu/lib/python3.11/site-packages/nvidia/cublas/lib"
+  - "/opt/envs/gnina_gpu/lib/python3.11/site-packages/nvidia/cuda_nvrtc/lib"
   - "/opt/envs/gnina_gpu/lib/python3.11/site-packages/nvidia/cufft/lib"
   - "/opt/envs/gnina_gpu/lib/python3.11/site-packages/nvidia/cusolver/lib"
+  - "/opt/envs/gnina_gpu/lib/python3.11/site-packages/nvidia/cusparse/lib"
+  - "/opt/envs/gnina_gpu/lib/python3.11/site-packages/nvidia/nvjitlink/lib"
   - "/opt/envs/gnina_gpu/lib/python3.11/site-packages/nvidia/nvtx/lib"
   - "/opt/envs/gnina_gpu/lib"
+  - "/usr/local/cuda/lib64"
+  - "/usr/lib/x86_64-linux-gnu"
+  - "/usr/lib64-nvidia"
 artifacts:
   - name: "gnina_1_3_binary"
     source_url: "https://github.com/gnina/gnina/releases/tag/v1.3"

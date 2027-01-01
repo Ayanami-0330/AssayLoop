@@ -2,20 +2,22 @@
 # Contains installation and binary metadata only; gate thresholds live in pilot_tools.yaml.
 
 env_name: docking_cpu
-compute_tier: cpu
+compute_tier: cpu_high_mem
 python_version: "3.11"
 tools:
   - autodock4
   - autodock4zn
 install_commands:
   - "apt-get update -qq && apt-get install -y -qq autogrid openbabel"
-  - "micromamba install -y -n docking_cpu -c conda-forge vina meeko spyrmsd rdkit"
-  - "pip install --no-cache-dir chembl_structure_pipeline>=1.2"
+  - >-
+    micromamba create -y -p /opt/envs/docking_cpu -c conda-forge
+    python=3.11 vina=1.2.7 meeko spyrmsd rdkit pyyaml
+  - "/opt/envs/docking_cpu/bin/pip install --no-cache-dir chembl_structure_pipeline>=1.2"
   - "curl -L -o /opt/autodock4zn/AD4Zn.dat https://raw.githubusercontent.com/ccsb-scripps/AutoDock-Vina/develop/data/AD4Zn.dat"
 artifacts:
   - name: "autodock_vina_1_2"
     source_url: "https://github.com/ccsb-scripps/AutoDock-Vina"
-    sha256: "TBD_PIN_ON_FIRST_COLAB_RUN"
+    sha256: "522b974a2b8c87b93facbcf8dde752220224ca82a2e4793f4afea1e28faac5c4"
   - name: "autodock4zn_parameter_file"
     source_url: "https://raw.githubusercontent.com/ccsb-scripps/AutoDock-Vina/develop/data/AD4Zn.dat"
     sha256: "12b45d377f081c9f3dc25fba2d4585bb01b8367023f309769e441b8457fb1c00"

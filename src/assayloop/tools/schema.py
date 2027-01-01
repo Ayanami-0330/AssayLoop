@@ -63,6 +63,7 @@ VALID_ERROR_CODES: frozenset[str] = frozenset(
         "prep_failed",
         "docking_failed",
         "cofolding_failed",
+        "cuda_oom",
         "embedding_failed",
         "upstream_failed",
         "prediction_failed",

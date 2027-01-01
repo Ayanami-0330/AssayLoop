@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import shutil
 import subprocess
 import time
@@ -203,14 +204,18 @@ def extract_bond_order_restored_ligand_sdf(
     )
     if raw_mol is None:
         return False
-    restored = AllChem.AssignBondOrdersFromTemplate(template, raw_mol)
-    writer = Chem.SDWriter(str(dest_sdf_path))
-    writer.write(restored)
-    writer.close()
-    dest_sdf_path.write_text(
-        strip_sdf_header(dest_sdf_path.read_text(encoding="utf-8"), inchikey_27),
-        encoding="utf-8",
-    )
+    try:
+        restored = AllChem.AssignBondOrdersFromTemplate(template, raw_mol)
+        writer = Chem.SDWriter(str(dest_sdf_path))
+        writer.write(restored)
+        writer.close()
+        dest_sdf_path.write_text(
+            strip_sdf_header(dest_sdf_path.read_text(encoding="utf-8"), inchikey_27),
+            encoding="utf-8",
+        )
+    except Exception:
+        dest_sdf_path.unlink(missing_ok=True)
+        return False
     return dest_sdf_path.is_file()
 
 
@@ -579,6 +584,44 @@ def _prepare_chunk_inputs(
         )
 
 
+_CUDA_OOM_MARKERS: tuple[str, ...] = (
+    "cuda out of memory",
+    "outofmemoryerror",
+    "cudnn_status_alloc_failed",
+    "cublas_status_alloc_failed",
+)
+
+
+def _build_boltz_subprocess_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    env = dict(os.environ if base_env is None else base_env)
+    raw_conf = env.get("PYTORCH_CUDA_ALLOC_CONF", "")
+    items = [entry.strip() for entry in raw_conf.split(",") if entry.strip()]
+    has_expandable = any(
+        entry.split(":", 1)[0].strip().lower() == "expandable_segments" for entry in items
+    )
+    if not has_expandable:
+        items.append("expandable_segments:True")
+    env["PYTORCH_CUDA_ALLOC_CONF"] = ",".join(items)
+    return env
+
+
+def _is_cuda_oom_output(stdout: str | None, stderr: str | None) -> bool:
+    combined = f"{stdout or ''}\n{stderr or ''}".lower()
+    return any(marker in combined for marker in _CUDA_OOM_MARKERS)
+
+
+def _resolve_required_ions(kwargs: Mapping[str, Any]) -> dict[str, int]:
+    if "ions" not in kwargs or kwargs["ions"] is None:
+        raise ValueError(
+            "Boltz2Adapter requires an explicit ions mapping "
+            "(pass {} only for ion-free targets)."
+        )
+    raw_ions = kwargs["ions"]
+    if not isinstance(raw_ions, Mapping):
+        raise ValueError("Boltz2Adapter ions argument must be a mapping of CCD code to count.")
+    return {str(code): int(count) for code, count in raw_ions.items()}
+
+
 def _run_boltz_batch_chunk(
     exe: str,
     scratch: Path,
@@ -611,14 +654,22 @@ def _run_boltz_batch_chunk(
     t0 = time.perf_counter()
     try:
         proc = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=chunk_timeout, check=False
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=chunk_timeout,
+            check=False,
+            env=_build_boltz_subprocess_env(),
         )
     except subprocess.TimeoutExpired:
         per_item = (time.perf_counter() - t0) / max(1, len(chunk))
         return _failed_batch_outcomes(chunk, "timeout", per_item)
     per_item = (time.perf_counter() - t0) / max(1, len(chunk))
     if proc.returncode != 0:
-        return _failed_batch_outcomes(chunk, "cofolding_failed", per_item)
+        err_code = "cuda_oom" if _is_cuda_oom_output(proc.stdout, proc.stderr) else (
+            "cofolding_failed"
+        )
+        return _failed_batch_outcomes(chunk, err_code, per_item)
     ordered_chains = sorted(chain_sequences)
     permanent_root = scratch / "predictions"
     return {
@@ -734,6 +785,7 @@ def export_boltz2_conf_from_aff_predictions(
         diagnostics={
             "shared_trunk_source": str(aff_predictions_root),
             "derived_from_aff_predictions": True,
+            "incremental_gpu_runtime_sec": 0.0,
         },
     )
 
@@ -843,6 +895,7 @@ class Boltz2Adapter(ToolAdapter):
                 conf_config=self.config, receptor_dir=receptor_dir,
                 chain_sequences=kwargs.get("chain_sequences"), write_bundle=False,
             )
+        ions = _resolve_required_ions(kwargs)
         exe = shutil.which("boltz")
         if exe is None:
             return self.build_failed_result(
@@ -857,7 +910,7 @@ class Boltz2Adapter(ToolAdapter):
         tasks = _collect_sorted_isomer_tasks(molecules, isomers_by_key)
         outcomes, resumed, executed, input_fp = self._run_batched_with_checkpoint(
             exe, scratch, ckpt_path, tasks, task_id=task_id, chain_sequences=seqs,
-            ions=dict(kwargs.get("ions") or {}), msa_by_chain=msa_map,
+            ions=ions, msa_by_chain=msa_map,
             predict_affinity=pred_aff, batch_size=batch_size, seed=seed,
             timeout_sec=timeout_sec,
         )
