@@ -292,7 +292,7 @@ def _run_unidock_batch_chunk(
         search_mode=search_mode, exhaustiveness=exhaustiveness,
         num_modes=num_modes, seed=seed,
     )
-    batch_timeout = fast_timeout_sec * max(1, math.ceil(len(chunk) / 20))
+    batch_timeout = fast_timeout_sec * max(1, math.ceil(len(chunk) / 10))
     t0 = time.perf_counter()
     try:
         proc = subprocess.run(
@@ -647,6 +647,11 @@ class AutoDock4Adapter(ToolAdapter):
                 diagnostics={"backend": backend_kind},
             )
         prep_timeout, fast_timeout = _resolve_timeouts(kwargs)
+        runtime_cfg = kwargs.get("runtime_cfg") or {}
+        dock_timeout = float(
+            kwargs.get("timeout_sec")
+            or runtime_cfg.get("cpu_physics_subprocess_timeout_sec", fast_timeout)
+        )
         prefix = maps_dir / ("receptor_tz" if self.tool_id == "autodock4zn" else "receptor")
         poses_dir = output_bundle_dir / "poses"
         poses_dir.mkdir(parents=True, exist_ok=True)
@@ -657,7 +662,7 @@ class AutoDock4Adapter(ToolAdapter):
                 mol=mol, iso_entry=isomers_by_key.get(mol.inchikey_27, {}),
                 score_one_isomer=lambda s, i, m=mol: self._run_one(
                     backend_kind, backend_ref, prefix, scratch, m.inchikey_27, s, i, seed,
-                    prep_timeout_sec=prep_timeout, fast_timeout_sec=fast_timeout,
+                    prep_timeout_sec=prep_timeout, fast_timeout_sec=dock_timeout,
                 ),
                 finalize_winner=lambda w, _s, m=mol: (
                     _convert_pose_to_sanitized_sdf(

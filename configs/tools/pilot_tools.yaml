@@ -28,7 +28,6 @@ smoke_test:
   stratification_seed: 2025
   redundancy_sample_size: 100
   deterministic_seed: 42
-  docking_exhaustiveness: 8
   reference_gpu: "Colab L4 24GB"
 
 gates:
@@ -74,6 +73,7 @@ gates:
     cofolding_max_sec_per_isomer: 90.0
     prep_timeout_sec: 120
     fast_subprocess_timeout_sec: 180
+    cpu_physics_subprocess_timeout_sec: 360
     cofolding_subprocess_timeout_sec: 600
     source_type: engineering_gate
     citation: "Engineering gate aligned with Wang & Kireev (JCIM 2026) excluding hour-scale MD/ABFE"

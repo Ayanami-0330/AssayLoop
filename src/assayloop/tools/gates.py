@@ -260,12 +260,12 @@ def evaluate_runtime_gate(
     if is_cofolding:
         limit = float(runtime_cfg["cofolding_max_sec_per_isomer"])
         runtime_tier = "cofolding"
-    elif compute_tier in {"cpu", "cpu_high_mem"}:
+    elif compute_tier == "cpu_high_mem":
         limit = float(runtime_cfg["cpu_physics_docking_max_sec_per_isomer"])
         runtime_tier = "cpu_physics_docking"
     else:
         limit = float(runtime_cfg["fast_tool_max_sec_per_isomer"])
-        runtime_tier = "fast_gpu_tool"
+        runtime_tier = "fast_tool"
     return {
         "passed": sec_per_isomer <= limit + 1e-12,
         "runtime_tier": runtime_tier,

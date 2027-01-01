@@ -2084,8 +2084,299 @@ def test_cli_aggregate_only_reevaluates_repro_and_isolates_failed_tools(tmp_path
     assert audit["reproducibility"]["t1_mmp8"]["boltz2_aff"]["passed"] is True
     assert audit["reproducibility"]["t1_mmp8"]["boltz2_conf"]["passed"] is True
     assert audit["reproducibility"]["t1_mmp8"]["autodock4zn"]["passed"] is False
-    assert "unidock_vina" not in audit["redundancy"]["t1_mmp8"]["pruning"]["pruned_tools"]
+    assert audit["redundancy"]["t1_mmp8"]["pruning"]["pruned_tools"] == {} or (
+        "unidock_vina" not in audit["redundancy"]["t1_mmp8"]["pruning"]["pruned_tools"]
+    )
     assert "autodock4zn" not in audit["redundancy"]["t1_mmp8"]["matrix"]
     budget_map = {(i["task_id"], i["tool_id"]): i for i in audit["budget"]["breakdown"]}
     assert budget_map[("t1_mmp8", "boltz2_conf")]["estimated_cu"] == 0.0
     assert budget_map[("t1_mmp8", "boltz2_conf")]["derived_from_tool"] == "boltz2_aff"
+
+
+def test_wave1_gates_docking_timeouts_and_boltz2_resilience(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import assayloop.tools.adapters.boltz2 as boltz_mod
+    import assayloop.tools.adapters.docking as docking_mod
+
+    cfg = load_pilot_tools()
+    assert "docking_exhaustiveness" not in cfg["smoke_test"]
+    r_cfg = cfg["gates"]["runtime"]
+    assert r_cfg["cpu_physics_subprocess_timeout_sec"] == 360
+    cpu_fast = evaluate_runtime_gate(
+        29.0, is_cofolding=False, runtime_cfg=r_cfg, compute_tier="cpu"
+    )
+    assert cpu_fast["passed"] and cpu_fast["runtime_tier"] == "fast_tool"
+    assert not evaluate_runtime_gate(
+        31.0, is_cofolding=False, runtime_cfg=r_cfg, compute_tier="cpu"
+    )["passed"]
+    cpu_dock = evaluate_runtime_gate(
+        71.2, is_cofolding=False, runtime_cfg=r_cfg, compute_tier="cpu_high_mem"
+    )
+    assert cpu_dock["passed"] and cpu_dock["runtime_tier"] == "cpu_physics_docking"
+
+    ud_timeouts: list[float] = []
+    ad4_timeouts: list[float] = []
+
+    class _OkProc:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    def _fake_ud_run(cmd: list[str], **kw: Any) -> _OkProc:
+        ud_timeouts.append(float(kw["timeout"]))
+        out_dir = Path(cmd[cmd.index("--dir") + 1])
+        for idx in range(11):
+            (out_dir / f"IK{idx:012d}-UHFFFAOYSA-N_0_out.pdbqt").write_text(
+                "REMARK VINA RESULT:   -9.0      0.0      0.0\n", encoding="utf-8"
+            )
+        return _OkProc()
+
+    monkeypatch.setattr(docking_mod.shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr(docking_mod, "_prepare_ligand_3d_sdf", lambda *_a: True)
+    monkeypatch.setattr(docking_mod, "_convert_sdf_to_pdbqt", lambda *_a, **_kw: True)
+    monkeypatch.setattr(docking_mod, "_convert_pose_to_sanitized_sdf", lambda *_a, **_kw: True)
+    monkeypatch.setattr(docking_mod.subprocess, "run", _fake_ud_run)
+    rec = tmp_path / "rec"
+    (rec / "autodock4_maps").mkdir(parents=True)
+    (rec / "receptor_clean.pdbqt").write_text("ATOM\n", encoding="utf-8")
+    (rec / "docking_box.json").write_text(
+        json.dumps({"center_x": 0, "center_y": 0, "center_z": 0,
+                    "size_x": 22, "size_y": 22, "size_z": 22}),
+        encoding="utf-8",
+    )
+    mols11 = [_sample_mol(f"IK{i:012d}-UHFFFAOYSA-N") for i in range(11)]
+    build_tool_adapter("unidock_vina", cfg["tools"]["unidock_vina"]).run_molecules(
+        task_id="t2_fxa", molecules=mols11, isomers_by_key={},
+        output_bundle_dir=tmp_path / "ud_out", receptor_dir=rec, runtime_cfg=r_cfg,
+    )
+    assert ud_timeouts == [360.0]
+
+    def _fake_ad4_run(cmd: list[str], **kw: Any) -> _OkProc:
+        ad4_timeouts.append(float(kw["timeout"]))
+        out_p = Path(cmd[cmd.index("--out") + 1])
+        out_p.write_text("REMARK VINA RESULT:   -8.5      0.0      0.0\n", encoding="utf-8")
+        return _OkProc()
+
+    monkeypatch.setattr(docking_mod.subprocess, "run", _fake_ad4_run)
+    build_tool_adapter("autodock4", cfg["tools"]["autodock4"]).run_molecules(
+        task_id="t2_fxa", molecules=mols11[:1], isomers_by_key={},
+        output_bundle_dir=tmp_path / "ad4_out", receptor_dir=rec,
+        backend="cli", runtime_cfg=r_cfg,
+    )
+    assert ad4_timeouts == [360.0]
+
+    # Verify Boltz-2 cleans batch/chunk temp dirs, resolves portable checkpoint paths,
+    # and retries multi-item cuda_oom batches at batch_size=1.
+    mol_a = _sample_mol("AAAAAAAAAAAAAA-UHFFFAOYSA-N")
+    mol_b = _sample_mol("BBBBBBBBBBBBBB-UHFFFAOYSA-N")
+    b_rec = tmp_path / "b_rec"
+    b_rec.mkdir()
+    (b_rec / "chain_sequences.json").write_text(json.dumps({"A": "AAA"}), encoding="utf-8")
+    batch_sizes_seen: list[int] = []
+
+    class _FailOom:
+        returncode = 1
+        stdout = ""
+        stderr = "CUDA out of memory"
+
+    def _fake_boltz_run(cmd: list[str], **_kw: Any) -> Any:
+        in_dir = Path(cmd[cmd.index("predict") + 1])
+        out_dir = Path(cmd[cmd.index("--out_dir") + 1])
+        stems = sorted(p.stem for p in in_dir.glob("*.yaml"))
+        batch_sizes_seen.append(len(stems))
+        if len(stems) > 1:
+            return _FailOom()
+        for stem in stems:
+            _write_fake_boltz_stem_pred(
+                out_dir / f"boltz_results_{in_dir.name}" / "predictions" / stem,
+                stem, l2p=0.90,
+            )
+        return _OkProc()
+
+    monkeypatch.setattr(boltz_mod.shutil, "which", lambda _name: "/bin/boltz")
+    monkeypatch.setattr(boltz_mod.subprocess, "run", _fake_boltz_run)
+    monkeypatch.setattr(
+        boltz_mod, "extract_bond_order_restored_ligand_sdf",
+        lambda _cif, _smi, dst, _ik: (dst.write_text("M  END\n$$$$\n", encoding="utf-8") or True),
+    )
+    work_dir = tmp_path / "b_work"
+    ckpt = work_dir / "boltz2_conf" / "checkpoint.json"
+    adapter = build_tool_adapter("boltz2_conf", cfg["tools"]["boltz2_conf"])
+    res = adapter.run_molecules(
+        task_id="t1_mmp8", molecules=[mol_a, mol_b], isomers_by_key={},
+        output_bundle_dir=tmp_path / "b_out", receptor_dir=b_rec,
+        work_dir=work_dir, checkpoint_path=ckpt, batch_size=2, ions={"ZN": 2},
+    )
+    assert batch_sizes_seen == [2, 1, 1]
+    assert all(row.status == "ok" for row in res.rows)
+    scratch_dir = work_dir / "boltz2_conf"
+    assert not list(scratch_dir.glob("batch_*")) and not list(scratch_dir.glob("chunk_*_out"))
+
+    # Relocate checkpoint + predictions dir and rewrite stale absolute paths to test portability.
+    reloc_dir = tmp_path / "reloc_work"
+    import shutil
+    shutil.copytree(scratch_dir / "predictions", reloc_dir / "predictions")
+    reloc_ckpt = reloc_dir / "checkpoint.json"
+    ckpt_data = json.loads(ckpt.read_text(encoding="utf-8"))
+    for entry in ckpt_data["completed"].values():
+        entry["prediction_dir"] = "/nonexistent/old/host/predictions/x"
+        entry["pose_path"] = f"/nonexistent/old/host/{Path(entry['pose_path']).name}"
+    reloc_ckpt.write_text(json.dumps(ckpt_data), encoding="utf-8")
+    loaded = boltz_mod._load_completed_checkpoint(
+        reloc_ckpt, tool_id="boltz2_conf", seed=42,
+        input_fingerprint=res.diagnostics["input_fingerprint"],
+    )
+    assert set(loaded) == {f"{mol_a.inchikey_27}__00", f"{mol_b.inchikey_27}__00"}
+    assert all(Path(e["pose_path"]).is_file() for e in loaded.values())
+
+
+def test_prerun_sharding_resume_merge_t5_migration_and_gate1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import assayloop.tools.prerun as prerun_mod
+    import assayloop.tools.adapters.boltz2 as boltz_mod
+    from assayloop.config import load_data_paths
+
+    cfg = load_pilot_tools()
+    data_root = tmp_path / "data"
+    keys = [f"PREKEY{i:08d}-UHFFFAOYSA-N" for i in range(12)]
+    gt_rows = [
+        {
+            "inchikey_27": k, "inchikey_14": k[:14], "raw_id": f"RAW_{i}",
+            "standardized_smiles": "CCO", "raw_target_text": "7.0", "target_numeric": "7.0",
+            "target_modifier": "=", "is_exact": "true", "is_hit": "false",
+            "official_series": "SER_HIDE", "date": "2004-06-15",
+            "stereo_spec_status": "achiral_none", "needs_3d_stereo_enumeration": "false",
+            "is_ambiguous_14_group": "false", "ambiguous_14_group_id": "",
+            "ambiguous_14_reason": "", "agg_avg_d60": "0",
+        }
+        for i, k in enumerate(keys)
+    ]
+    _write_fake_gt(data_root / "private_gt", "t1_mmp8", gt_rows)
+    _write_fake_gt(data_root / "private_gt", "t5_openadmet_hlm", gt_rows)
+    dev_csv = data_root / "private_gt" / "t5_openadmet_hlm" / "dev_train_3759.csv"
+    dev_csv.write_text("inchikey_27\nDEVONLY0000000-UHFFFAOYSA-N\n", encoding="utf-8")
+    paths = load_data_paths(data_root=data_root)
+    monkeypatch.setitem(prerun_mod.EXPECTED_FORMAL_COUNTS, "t1_mmp8", 12)
+    monkeypatch.setitem(prerun_mod.EXPECTED_FORMAL_COUNTS, "t5_openadmet_hlm", 12)
+
+    mols = [_sample_mol(k) for k in keys]
+    iso_map = {k: {"n_isomers_kept": 2 if i % 2 == 0 else 1} for i, k in enumerate(keys)}
+    lead_keys = [keys[0], keys[2], keys[5]]
+    shards = prerun_mod.build_deterministic_shards(
+        mols, iso_map, target_isomers_per_shard=4, lead_inchikeys=lead_keys
+    )
+    assert prerun_mod.count_lead_shards(shards, lead_keys) == 2
+    assert {m.inchikey_27 for s in shards[:2] for m in s} == set(lead_keys)
+
+    # Pre-populate shard 0 and verify run_prerun_shards skips it cleanly.
+    shards_root = tmp_path / "shards"
+    calls: list[list[str]] = []
+
+    class _FakeAdapter:
+        pose_format = "sdf"
+        require_primary_score = True
+
+        def run_molecules(self, *, task_id: str, molecules: Any, output_bundle_dir: Path, **_k):
+            calls.append([m.inchikey_27 for m in molecules])
+            poses = output_bundle_dir / "poses"
+            poses.mkdir(parents=True, exist_ok=True)
+            rows = []
+            for idx, m in enumerate(molecules):
+                (poses / f"{m.inchikey_27}.sdf").write_text(
+                    f"{m.inchikey_27}\n  RDKit\n\n  0  0  0\nM  END\n$$$$\n", encoding="utf-8"
+                )
+                rows.append(_ok_row(m.inchikey_27, -8.0 - idx * 0.1, runtime=1.0))
+            from assayloop.tools.adapters.base import AdapterRunResult
+            return AdapterRunResult(
+                task_id=task_id, tool_id="unidock_vina", tool_version="unidock_vina",
+                rows=rows, pose_format="sdf", require_primary_score=True,
+                diagnostics={"positive_energy_count": 0},
+            )
+
+    monkeypatch.setattr(prerun_mod, "build_tool_adapter", lambda *_a: _FakeAdapter())
+    first_run = prerun_mod.run_prerun_shards(
+        paths=paths, tools_cfg=cfg, task_id="t1_mmp8", tool_id="unidock_vina",
+        shards=shards, isomers_by_key=iso_map, shards_root=shards_root,
+    )
+    assert len(first_run["shards"]) == len(shards)
+    calls.clear()
+    second_run = prerun_mod.run_prerun_shards(
+        paths=paths, tools_cfg=cfg, task_id="t1_mmp8", tool_id="unidock_vina",
+        shards=shards, isomers_by_key=iso_map, shards_root=shards_root,
+    )
+    assert calls == [] and all(item["skipped"] for item in second_run["shards"])
+    merged = prerun_mod.merge_prerun_shards(
+        paths=paths, tools_cfg=cfg, task_id="t1_mmp8", tool_id="unidock_vina",
+        expected_molecules=mols, shards_root=shards_root, n_shards=len(shards),
+    )
+    assert merged["row_count"] == 12 and merged["audit"]["passed"] is True
+
+    # Test T5 migration + formal audit.
+    for tool_id, spec in cfg["tools"].items():
+        if "t5_openadmet_hlm" not in spec["tasks"]:
+            continue
+        req = bool(spec["is_ranking_tool"])
+        rows = [
+            ToolScoreRow(
+                inchikey_27=k, status="ok", primary_score=(float(i) if req else None),
+                mean_score=(float(i) if req else None), n_isomers_enumerated=1,
+                n_isomers_succeeded=1, is_truncated=False, runtime_sec=0.1, error_code="",
+            )
+            for i, k in enumerate(keys)
+        ]
+        write_tool_output_bundle(
+            paths.tool_outputs_smoke / "t5_openadmet_hlm" / tool_id,
+            task_id="t5_openadmet_hlm", tool_id=tool_id, rows=rows,
+            pose_format="none", require_primary_score=req, tool_version=tool_id,
+        )
+    mig = prerun_mod.migrate_t5_smoke_to_formal(paths=paths, tools_cfg=cfg)
+    assert len(mig["migrated_tools"]) == 6
+    assert all(res["passed"] for res in mig["migrated_tools"].values())
+
+    # Test Gate 1 decision (prune vs retain).
+    ref_dir = tmp_path / "g1_ref"
+    hi_dir = tmp_path / "g1_hi"
+    lo_dir = tmp_path / "g1_lo"
+    _write_fake_pose_bundle(
+        ref_dir, "t2_fxa", "unidock_vina",
+        [_ok_row(k, -float(i), runtime=1.0) for i, k in enumerate(keys)], "none",
+    )
+    _write_fake_pose_bundle(
+        hi_dir, "t2_fxa", "autodock4",
+        [_ok_row(k, -float(i), runtime=1.0) for i, k in enumerate(keys)], "none",
+    )
+    _write_fake_pose_bundle(
+        lo_dir, "t2_fxa", "autodock4",
+        [_ok_row(k, -float((i * 5) % 12), runtime=1.0) for i, k in enumerate(keys)], "none",
+    )
+    assert prerun_mod.evaluate_sub100_gate1_decision(
+        reference_bundle_dir=ref_dir, candidate_bundle_dirs=[hi_dir],
+        ref_direction="lower", cand_direction="lower", sub100_inchikeys=keys,
+        bootstrap_reps=200, seed=42,
+    )["decision"] == "prune_redundant"
+    assert prerun_mod.evaluate_sub100_gate1_decision(
+        reference_bundle_dir=ref_dir, candidate_bundle_dirs=[lo_dir],
+        ref_direction="lower", cand_direction="lower", sub100_inchikeys=keys,
+        bootstrap_reps=200, seed=42,
+    )["decision"] == "retain_independent"
+
+    # Test T1 boltz2_conf shared-trunk export.
+    rec_t1 = paths.receptors / "t1_mmp8"
+    rec_t1.mkdir(parents=True)
+    (rec_t1 / "chain_sequences.json").write_text(json.dumps({"A": "AAA"}), encoding="utf-8")
+    aff_root = tmp_path / "aff_preds"
+    for k in keys:
+        _write_fake_boltz_stem_pred(aff_root / "predictions" / f"{k}__00", f"{k}__00", l2p=0.91)
+    monkeypatch.setattr(
+        boltz_mod, "extract_bond_order_restored_ligand_sdf",
+        lambda _cif, _smi, dst, ik: (
+            dst.write_text(f"{ik}\n  RDKit\n\n  0  0  0\nM  END\n$$$$\n", encoding="utf-8") or True
+        ),
+    )
+    exported = prerun_mod.export_t1_boltz2_conf(
+        paths=paths, tools_cfg=cfg, aff_predictions_root=aff_root, isomers_by_key={}
+    )
+    assert exported["audit"]["passed"] is True
+    assert exported["diagnostics"]["incremental_gpu_runtime_sec"] == 0.0

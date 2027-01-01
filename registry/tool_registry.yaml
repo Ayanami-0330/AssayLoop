@@ -140,7 +140,8 @@ layer2_tools:
       column). Passed <= 90.0 s/isomer runtime gate and atomic resume check (resumed_isomers=5,
       executed_isomers=4 on prefix 0:7). Mandatory Stage 3 Top-40 overlap sensitivity required
       for the 2 overlapping molecules. Cross-host drift confined to slice 0:3 (BVBCYSCDPCQTJR
-      0.0468 winner-isomer flip, CXHYALYRYDTWBV 0.0163); same-VM 16/16 matched to 0.0.
+      0.0468 winner-isomer flip, CXHYALYRYDTWBV 0.0163); same-VM 17/17 matched to 0.0 (18/20
+      overall including ABBSORNBQRGRJN in slice 0:3).
 
   - tool_id: autodock4zn
     tasks: ["t1_mmp8"]

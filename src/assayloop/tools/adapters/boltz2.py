@@ -379,6 +379,29 @@ def compute_boltz_input_fingerprint(
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _resolve_portable_pred_and_pose(
+    base_root: Path,
+    stem: str,
+    entry: Mapping[str, Any],
+) -> tuple[Path, Path] | None:
+    raw_pose = str(entry.get("pose_path", ""))
+    raw_pred = str(entry.get("prediction_dir", ""))
+    if raw_pose:
+        abs_pose = Path(raw_pose)
+        if abs_pose.is_file():
+            pred_dir = Path(raw_pred) if raw_pred else abs_pose.parent
+            return pred_dir, abs_pose
+    rel_pred_dir = base_root / "predictions" / stem
+    if not rel_pred_dir.is_dir():
+        return None
+    if raw_pose:
+        candidate = rel_pred_dir / Path(raw_pose).name
+        if candidate.is_file():
+            return rel_pred_dir, candidate
+    cifs = sorted(rel_pred_dir.glob("*.cif"))
+    return (rel_pred_dir, cifs[0]) if cifs else None
+
+
 def _load_completed_checkpoint(
     checkpoint_path: Path,
     *,
@@ -404,9 +427,13 @@ def _load_completed_checkpoint(
     for stem, entry in entries.items():
         if not isinstance(entry, Mapping) or entry.get("status") != "ok":
             continue
-        pose_path = Path(str(entry.get("pose_path", "")))
-        if pose_path.is_file():
-            restored[str(stem)] = dict(entry)
+        resolved = _resolve_portable_pred_and_pose(checkpoint_path.parent, str(stem), entry)
+        if resolved is None:
+            continue
+        copied = dict(entry)
+        copied["prediction_dir"] = str(resolved[0])
+        copied["pose_path"] = str(resolved[1])
+        restored[str(stem)] = copied
     return restored
 
 
@@ -474,13 +501,9 @@ def _index_checkpoint_predictions(predictions_root: Path) -> dict[str, tuple[Pat
     for stem, entry in completed.items():
         if not isinstance(entry, Mapping) or entry.get("status") != "ok":
             continue
-        pred_raw = entry.get("prediction_dir")
-        if pred_raw:
-            pred_dir = Path(str(pred_raw))
-        else:
-            pred_dir = Path(str(entry.get("pose_path", ""))).parent
-        if pred_dir.is_dir():
-            indexed[str(stem)] = (pred_dir, float(entry.get("runtime_sec", 0.0)))
+        resolved = _resolve_portable_pred_and_pose(predictions_root, str(stem), entry)
+        if resolved is not None and resolved[0].is_dir():
+            indexed[str(stem)] = (resolved[0], float(entry.get("runtime_sec", 0.0)))
     return indexed
 
 
@@ -639,46 +662,46 @@ def _run_boltz_batch_chunk(
 ) -> dict[str, dict[str, Any]]:
     batch_dir = scratch / f"batch_{chunk_idx:04d}"
     chunk_out = scratch / f"chunk_{chunk_idx:04d}_out"
-    _prepare_chunk_inputs(
-        batch_dir, chunk_out, chunk,
-        chain_sequences=chain_sequences, ions=ions,
-        msa_by_chain=msa_by_chain, predict_affinity=predict_affinity,
-    )
-    cmd = _build_boltz_predict_cmd(
-        exe, batch_dir, chunk_out, seed=seed,
-        diffusion_samples=diffusion_samples,
-        use_msa_server=not bool(msa_by_chain),
-        write_full_pae=write_full_pae,
-    )
-    chunk_timeout = timeout_sec * max(1, math.ceil(len(chunk) / 2))
-    t0 = time.perf_counter()
     try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=chunk_timeout,
-            check=False,
-            env=_build_boltz_subprocess_env(),
+        _prepare_chunk_inputs(
+            batch_dir, chunk_out, chunk,
+            chain_sequences=chain_sequences, ions=ions,
+            msa_by_chain=msa_by_chain, predict_affinity=predict_affinity,
         )
-    except subprocess.TimeoutExpired:
+        cmd = _build_boltz_predict_cmd(
+            exe, batch_dir, chunk_out, seed=seed,
+            diffusion_samples=diffusion_samples,
+            use_msa_server=not bool(msa_by_chain), write_full_pae=write_full_pae,
+        )
+        chunk_timeout = timeout_sec * max(1, math.ceil(len(chunk) / 2))
+        t0 = time.perf_counter()
+        try:
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=chunk_timeout,
+                check=False, env=_build_boltz_subprocess_env(),
+            )
+        except subprocess.TimeoutExpired:
+            return _failed_batch_outcomes(
+                chunk, "timeout", (time.perf_counter() - t0) / max(1, len(chunk))
+            )
         per_item = (time.perf_counter() - t0) / max(1, len(chunk))
-        return _failed_batch_outcomes(chunk, "timeout", per_item)
-    per_item = (time.perf_counter() - t0) / max(1, len(chunk))
-    if proc.returncode != 0:
-        err_code = "cuda_oom" if _is_cuda_oom_output(proc.stdout, proc.stderr) else (
-            "cofolding_failed"
-        )
-        return _failed_batch_outcomes(chunk, err_code, per_item)
-    ordered_chains = sorted(chain_sequences)
-    permanent_root = scratch / "predictions"
-    return {
-        str(item["stem"]): _parse_stem_output(
-            chunk_out, permanent_root, str(item["stem"]), int(item["idx"]),
-            ordered_chains, predict_affinity, per_item,
-        )
-        for item in chunk
-    }
+        if proc.returncode != 0:
+            err = "cuda_oom" if _is_cuda_oom_output(proc.stdout, proc.stderr) else (
+                "cofolding_failed"
+            )
+            return _failed_batch_outcomes(chunk, err, per_item)
+        ordered_chains = sorted(chain_sequences)
+        permanent_root = scratch / "predictions"
+        return {
+            str(item["stem"]): _parse_stem_output(
+                chunk_out, permanent_root, str(item["stem"]), int(item["idx"]),
+                ordered_chains, predict_affinity, per_item,
+            )
+            for item in chunk
+        }
+    finally:
+        shutil.rmtree(batch_dir, ignore_errors=True)
+        shutil.rmtree(chunk_out, ignore_errors=True)
 
 
 def _assemble_boltz_rows(
@@ -818,6 +841,45 @@ def _prepare_boltz_runtime(
     return seqs, msa_map, poses_dir, scratch, ckpt_path, pred_aff, batch_size, timeout_sec
 
 
+def _run_chunk_with_oom_fallback(
+    exe: str,
+    scratch: Path,
+    chunk_idx: int,
+    chunk: Sequence[Mapping[str, Any]],
+    *,
+    chain_sequences: Mapping[str, str],
+    ions: Mapping[str, int],
+    msa_by_chain: Mapping[str, Path],
+    predict_affinity: bool,
+    seed: int,
+    diffusion_samples: int,
+    write_full_pae: bool,
+    timeout_sec: float,
+) -> dict[str, dict[str, Any]]:
+    chunk_out = _run_boltz_batch_chunk(
+        exe, scratch, chunk_idx, chunk,
+        chain_sequences=chain_sequences, ions=ions, msa_by_chain=msa_by_chain,
+        predict_affinity=predict_affinity, seed=seed,
+        diffusion_samples=diffusion_samples, write_full_pae=write_full_pae,
+        timeout_sec=timeout_sec,
+    )
+    has_oom = any(entry.get("error_code") == "cuda_oom" for entry in chunk_out.values())
+    if len(chunk) <= 1 or not has_oom:
+        return chunk_out
+    retried: dict[str, dict[str, Any]] = {}
+    for item in chunk:
+        retried.update(
+            _run_boltz_batch_chunk(
+                exe, scratch, chunk_idx, [item],
+                chain_sequences=chain_sequences, ions=ions, msa_by_chain=msa_by_chain,
+                predict_affinity=predict_affinity, seed=seed,
+                diffusion_samples=diffusion_samples, write_full_pae=write_full_pae,
+                timeout_sec=timeout_sec,
+            )
+        )
+    return retried
+
+
 class Boltz2Adapter(ToolAdapter):
     """Adapter for Boltz-2 structure confidence (conf) and affinity head (aff)."""
 
@@ -852,7 +914,7 @@ class Boltz2Adapter(ToolAdapter):
         resumed_count = len(tasks) - len(pending)
         for start in range(0, len(pending), batch_size):
             chunk_idx = start // batch_size
-            chunk_out = _run_boltz_batch_chunk(
+            chunk_out = _run_chunk_with_oom_fallback(
                 exe, scratch, chunk_idx, pending[start:start + batch_size],
                 chain_sequences=chain_sequences, ions=ions, msa_by_chain=msa_by_chain,
                 predict_affinity=predict_affinity, seed=seed,
