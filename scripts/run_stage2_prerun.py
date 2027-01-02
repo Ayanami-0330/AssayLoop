@@ -109,7 +109,8 @@ def _dispatch_action(args: argparse.Namespace, paths: Any, tools_cfg: dict[str, 
             paths=paths, tools_cfg=tools_cfg, task_id=args.task, tool_id=args.tool,
             shards=shards, isomers_by_key=stereo_map, shards_root=shards_root,
             shard_start=args.shard_start, shard_end=args.shard_end,
-            work_root=args.work_root, keep_boltz_predictions=bool(args.keep_boltz_predictions),
+            work_root=args.work_root,
+            export_paired_conf_shards=bool(args.export_paired_conf_shards),
         )
         print(json.dumps(res, indent=2))
         return 0
@@ -140,7 +141,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--shard-end", type=int, default=None)
     parser.add_argument("--shards-root", type=Path, default=None)
     parser.add_argument("--work-root", type=Path, default=None)
-    parser.add_argument("--keep-boltz-predictions", action="store_true")
+    parser.add_argument("--export-paired-conf-shards", action="store_true")
     parser.add_argument("--aff-predictions-dir", type=Path, default=None)
     parser.add_argument("--output-json", type=Path, default=None)
     return parser

@@ -165,6 +165,50 @@ def _adapter_kwargs(
     return extra
 
 
+def _should_export_paired_conf(
+    tools_cfg: Mapping[str, Any],
+    task_id: str,
+    tool_id: str,
+    export_paired_conf_shards: bool,
+) -> bool:
+    if not export_paired_conf_shards or tool_id != "boltz2_aff":
+        return False
+    mapping = tools_cfg["tools"].get("boltz2_conf", {}).get("shared_trunk_source_by_task", {})
+    return mapping.get(task_id) == "boltz2_aff"
+
+
+def _export_paired_conf_shard(
+    *,
+    paths: Any,
+    tools_cfg: Mapping[str, Any],
+    task_id: str,
+    shard_mols: Sequence[LabelFreeMolecule],
+    isomers_by_key: Mapping[str, Mapping[str, Any]],
+    work_dir: Path,
+    conf_shard_dir: Path,
+) -> dict[str, Any]:
+    if conf_shard_dir.exists():
+        shutil.rmtree(conf_shard_dir)
+    conf_shard_dir.mkdir(parents=True, exist_ok=True)
+    conf_res = export_boltz2_conf_from_aff_predictions(
+        task_id=task_id,
+        molecules=shard_mols,
+        isomers_by_key=isomers_by_key,
+        aff_predictions_root=work_dir / "boltz2_aff",
+        output_bundle_dir=conf_shard_dir,
+        conf_config=tools_cfg["tools"]["boltz2_conf"],
+        receptor_dir=paths.receptors / task_id,
+        write_bundle=True,
+    )
+    _ensure_no_scratch_dirs(conf_shard_dir)
+    read_tool_output_bundle(conf_shard_dir, verify_sha256=True)
+    return {
+        "n_ok": sum(1 for row in conf_res.rows if row.status == "ok"),
+        "n_failed": sum(1 for row in conf_res.rows if row.status == "failed"),
+        "incremental_gpu_runtime_sec": 0.0,
+    }
+
+
 def _execute_single_shard(
     *,
     paths: Any,
@@ -176,44 +220,54 @@ def _execute_single_shard(
     isomers_by_key: Mapping[str, Mapping[str, Any]],
     shard_dir: Path,
     work_dir: Path,
-    keep_boltz_predictions: bool,
+    conf_shard_dir: Path | None = None,
 ) -> dict[str, Any]:
     spec = tools_cfg["tools"][tool_id]
     if shard_dir.exists():
         shutil.rmtree(shard_dir)
     shard_dir.mkdir(parents=True, exist_ok=True)
     work_dir.mkdir(parents=True, exist_ok=True)
-    adapter = build_tool_adapter(tool_id, spec)
-    extra_kw = _adapter_kwargs(
-        paths=paths, tools_cfg=tools_cfg, task_id=task_id,
-        tool_id=tool_id, spec=spec, work_dir=work_dir,
-    )
-    res = adapter.run_molecules(
-        task_id=task_id, molecules=shard_mols, isomers_by_key=isomers_by_key,
-        output_bundle_dir=shard_dir, **extra_kw,
-    )
-    if tool_id in _CPU_CLI_TOOLS and res.diagnostics.get("backend") != "cli":
-        raise RuntimeError(
-            f"Expected backend=='cli' for {tool_id}, got {res.diagnostics.get('backend')!r}"
+    paired_summary: dict[str, Any] | None = None
+    try:
+        adapter = build_tool_adapter(tool_id, spec)
+        extra_kw = _adapter_kwargs(
+            paths=paths, tools_cfg=tools_cfg, task_id=task_id,
+            tool_id=tool_id, spec=spec, work_dir=work_dir,
         )
-    write_tool_output_bundle(
-        shard_dir, task_id=res.task_id, tool_id=res.tool_id, rows=res.rows,
-        pose_format=res.pose_format, require_primary_score=res.require_primary_score,
-        tool_version=res.tool_version,
-    )
-    if not (keep_boltz_predictions and tool_id == "boltz2_aff"):
+        res = adapter.run_molecules(
+            task_id=task_id, molecules=shard_mols, isomers_by_key=isomers_by_key,
+            output_bundle_dir=shard_dir, **extra_kw,
+        )
+        if tool_id in _CPU_CLI_TOOLS and res.diagnostics.get("backend") != "cli":
+            raise RuntimeError(
+                f"Expected backend=='cli' for {tool_id}, got {res.diagnostics.get('backend')!r}"
+            )
+        write_tool_output_bundle(
+            shard_dir, task_id=res.task_id, tool_id=res.tool_id, rows=res.rows,
+            pose_format=res.pose_format, require_primary_score=res.require_primary_score,
+            tool_version=res.tool_version,
+        )
+        _ensure_no_scratch_dirs(shard_dir)
+        read_tool_output_bundle(shard_dir, verify_sha256=True)
+        if conf_shard_dir is not None:
+            paired_summary = _export_paired_conf_shard(
+                paths=paths, tools_cfg=tools_cfg, task_id=task_id,
+                shard_mols=shard_mols, isomers_by_key=isomers_by_key,
+                work_dir=work_dir, conf_shard_dir=conf_shard_dir,
+            )
+    finally:
         shutil.rmtree(work_dir, ignore_errors=True)
-    _ensure_no_scratch_dirs(shard_dir)
-    read_tool_output_bundle(shard_dir, verify_sha256=True)
-    return {
-        "shard_index": shard_idx,
-        "skipped": False,
-        "n_molecules": len(shard_mols),
+    summary: dict[str, Any] = {
+        "shard_index": shard_idx, "skipped": False, "n_molecules": len(shard_mols),
         "n_ok": sum(1 for row in res.rows if row.status == "ok"),
         "n_failed": sum(1 for row in res.rows if row.status == "failed"),
         "positive_energy_count": int(res.diagnostics.get("positive_energy_count", 0)),
         "runtime_sec": round(sum(row.runtime_sec for row in res.rows), 3),
+        "paired_conf_exported": conf_shard_dir is not None,
     }
+    if paired_summary is not None:
+        summary["paired_conf"] = paired_summary
+    return summary
 
 
 def run_prerun_shards(
@@ -228,20 +282,27 @@ def run_prerun_shards(
     shard_start: int = 0,
     shard_end: int | None = None,
     work_root: Path | None = None,
-    keep_boltz_predictions: bool = False,
+    export_paired_conf_shards: bool = False,
 ) -> dict[str, Any]:
     """Execute a contiguous shard range with SHA-verified skip-on-resume semantics."""
     end_idx = len(shards) if shard_end is None else min(len(shards), shard_end)
     if shard_start < 0 or shard_start > end_idx:
         raise ValueError(f"Invalid shard range [{shard_start}, {end_idx}) for {len(shards)}.")
+    paired_conf = _should_export_paired_conf(
+        tools_cfg, task_id, tool_id, export_paired_conf_shards
+    )
     task_shards_dir = shards_root / task_id / tool_id
+    conf_shards_dir = shards_root / task_id / "boltz2_conf"
     base_work = work_root or (shards_root / "_work" / task_id / tool_id)
     results: list[dict[str, Any]] = []
     for idx in range(shard_start, end_idx):
         shard_mols = shards[idx]
         shard_dir = task_shards_dir / f"shard_{idx:04d}"
+        conf_shard_dir = (conf_shards_dir / f"shard_{idx:04d}") if paired_conf else None
         expected_keys = [mol.inchikey_27 for mol in shard_mols]
-        if is_valid_completed_shard(shard_dir, expected_keys):
+        aff_ok = is_valid_completed_shard(shard_dir, expected_keys)
+        conf_ok = conf_shard_dir is None or is_valid_completed_shard(conf_shard_dir, expected_keys)
+        if aff_ok and conf_ok:
             results.append({"shard_index": idx, "skipped": True, "n_molecules": len(shard_mols)})
             continue
         results.append(
@@ -249,7 +310,7 @@ def run_prerun_shards(
                 paths=paths, tools_cfg=tools_cfg, task_id=task_id, tool_id=tool_id,
                 shard_idx=idx, shard_mols=shard_mols, isomers_by_key=isomers_by_key,
                 shard_dir=shard_dir, work_dir=base_work / f"shard_{idx:04d}",
-                keep_boltz_predictions=keep_boltz_predictions,
+                conf_shard_dir=conf_shard_dir,
             )
         )
     return {"task_id": task_id, "tool_id": tool_id, "shards": results}

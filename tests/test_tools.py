@@ -2380,3 +2380,131 @@ def test_prerun_sharding_resume_merge_t5_migration_and_gate1(
     )
     assert exported["audit"]["passed"] is True
     assert exported["diagnostics"]["incremental_gpu_runtime_sec"] == 0.0
+
+
+def _make_fake_aff_adapter(calls: list[list[str]]) -> Any:
+    from assayloop.tools.adapters.base import AdapterRunResult
+
+    class _FakeAffAdapter:
+        pose_format = "boltz2_cif_and_sdf"
+        require_primary_score = True
+
+        def run_molecules(
+            self, *, task_id: str, molecules: Any, output_bundle_dir: Path,
+            work_dir: Path, **_k: Any,
+        ) -> AdapterRunResult:
+            calls.append([m.inchikey_27 for m in molecules])
+            poses = output_bundle_dir / "poses"
+            poses.mkdir(parents=True, exist_ok=True)
+            rows = []
+            for idx, m in enumerate(molecules):
+                stem = f"{m.inchikey_27}__00"
+                _write_fake_boltz_stem_pred(
+                    work_dir / "boltz2_aff" / "predictions" / stem, stem, l2p=0.80 + 0.01 * idx
+                )
+                (poses / f"{m.inchikey_27}.cif").write_text(
+                    f"data_{m.inchikey_27}\n_atom_site.group_PDB ATOM\n", encoding="utf-8"
+                )
+                (poses / f"{m.inchikey_27}_ligand.sdf").write_text(
+                    f"{m.inchikey_27}\n  RDKit\n\n  0  0  0\nM  END\n$$$$\n", encoding="utf-8"
+                )
+                rows.append(_ok_row(m.inchikey_27, 7.5 + 0.1 * idx, runtime=1.0))
+            return AdapterRunResult(
+                task_id=task_id, tool_id="boltz2_aff", tool_version="boltz2",
+                rows=rows, pose_format="boltz2_cif_and_sdf", require_primary_score=True,
+            )
+
+    return _FakeAffAdapter()
+
+
+def _setup_paired_boltz2_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, keys: list[str],
+) -> tuple[Any, dict[str, Any], list[list[str]]]:
+    import assayloop.tools.adapters.boltz2 as boltz_mod
+    import assayloop.tools.prerun as prerun_mod
+    from assayloop.config import load_data_paths
+
+    data_root = tmp_path / "data"
+    gt_rows = [
+        {
+            "inchikey_27": k, "inchikey_14": k[:14], "raw_id": f"RAW_{i}",
+            "standardized_smiles": "CCO", "raw_target_text": "7.0", "target_numeric": "7.0",
+            "target_modifier": "=", "is_exact": "true", "is_hit": "false",
+            "official_series": "SER_HIDE", "date": "2004-06-15",
+            "stereo_spec_status": "achiral_none", "needs_3d_stereo_enumeration": "false",
+            "is_ambiguous_14_group": "false", "ambiguous_14_group_id": "",
+            "ambiguous_14_reason": "", "agg_avg_d60": "0",
+        }
+        for i, k in enumerate(keys)
+    ]
+    _write_fake_gt(data_root / "private_gt", "t1_mmp8", gt_rows)
+    paths = load_data_paths(data_root=data_root)
+    (paths.receptors / "t1_mmp8").mkdir(parents=True)
+    (paths.receptors / "t1_mmp8" / "chain_sequences.json").write_text(
+        json.dumps({"A": "AAA"}), encoding="utf-8"
+    )
+    monkeypatch.setitem(prerun_mod.EXPECTED_FORMAL_COUNTS, "t1_mmp8", len(keys))
+    monkeypatch.setattr(
+        boltz_mod, "extract_bond_order_restored_ligand_sdf",
+        lambda _c, _s, dst, ik: (
+            dst.write_text(f"{ik}\n  RDKit\n\n  0  0  0\nM  END\n$$$$\n", encoding="utf-8") or True
+        ),
+    )
+    calls: list[list[str]] = []
+    monkeypatch.setattr(prerun_mod, "build_tool_adapter", lambda *_a: _make_fake_aff_adapter(calls))
+    return paths, load_pilot_tools(), calls
+
+
+def test_prerun_paired_boltz2_conf_shard_export_resume_and_merge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import inspect
+    import shutil
+    import assayloop.tools.prerun as prerun_mod
+
+    sig_params = inspect.signature(prerun_mod.run_prerun_shards).parameters
+    assert "keep_boltz_predictions" not in sig_params
+    cli = _load_script_module("run_stage2_prerun.py")
+    parser = cli.build_parser()
+    assert not any("--keep-boltz-predictions" in a.option_strings for a in parser._actions)
+    parsed = parser.parse_args(["--run-tool", "--export-paired-conf-shards"])
+    assert parsed.export_paired_conf_shards is True
+
+    keys = [f"PAIRKY{i:08d}-UHFFFAOYSA-N" for i in range(4)]
+    paths, cfg, calls = _setup_paired_boltz2_env(tmp_path, monkeypatch, keys)
+    mols = [_sample_mol(k) for k in keys]
+    shards = prerun_mod.build_deterministic_shards(mols, {}, target_isomers_per_shard=2)
+    shards_root, work_root = tmp_path / "shards", tmp_path / "work"
+    res1 = prerun_mod.run_prerun_shards(
+        paths=paths, tools_cfg=cfg, task_id="t1_mmp8", tool_id="boltz2_aff",
+        shards=shards, isomers_by_key={}, shards_root=shards_root, work_root=work_root,
+        export_paired_conf_shards=True,
+    )
+    assert all(item["paired_conf_exported"] for item in res1["shards"])
+    assert not (work_root / "shard_0000").exists() and not (work_root / "shard_0001").exists()
+    calls.clear()
+    res2 = prerun_mod.run_prerun_shards(
+        paths=paths, tools_cfg=cfg, task_id="t1_mmp8", tool_id="boltz2_aff",
+        shards=shards, isomers_by_key={}, shards_root=shards_root, work_root=work_root,
+        export_paired_conf_shards=True,
+    )
+    assert calls == [] and all(item["skipped"] for item in res2["shards"])
+    shutil.rmtree(shards_root / "t1_mmp8" / "boltz2_conf" / "shard_0000")
+    res3 = prerun_mod.run_prerun_shards(
+        paths=paths, tools_cfg=cfg, task_id="t1_mmp8", tool_id="boltz2_aff",
+        shards=shards, isomers_by_key={}, shards_root=shards_root, work_root=work_root,
+        export_paired_conf_shards=True,
+    )
+    assert len(calls) == 1 and not res3["shards"][0]["skipped"] and res3["shards"][1]["skipped"]
+    merged_aff = prerun_mod.merge_prerun_shards(
+        paths=paths, tools_cfg=cfg, task_id="t1_mmp8", tool_id="boltz2_aff",
+        expected_molecules=mols, shards_root=shards_root, n_shards=2,
+    )
+    merged_conf = prerun_mod.merge_prerun_shards(
+        paths=paths, tools_cfg=cfg, task_id="t1_mmp8", tool_id="boltz2_conf",
+        expected_molecules=mols, shards_root=shards_root, n_shards=2,
+    )
+    assert merged_aff["audit"]["passed"] and merged_conf["audit"]["passed"]
+    aff_b = read_tool_output_bundle(paths.tool_outputs / "t1_mmp8" / "boltz2_aff")
+    conf_b = read_tool_output_bundle(paths.tool_outputs / "t1_mmp8" / "boltz2_conf")
+    assert all(a.primary_score != c.primary_score for a, c in zip(aff_b.rows, conf_b.rows))
